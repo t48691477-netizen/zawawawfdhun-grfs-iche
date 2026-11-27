@@ -1,0 +1,6 @@
+{
+  "name": "Арена — Исправленный файл",
+  "description": "Исправленный HTML-файл игры Арена с копированием в один клик и предпросмотром.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
