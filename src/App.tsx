@@ -1,8 +1,10 @@
 import {useEffect, useRef, useState} from 'react';
-import {Check, Code2, Copy, Download, Play, Wrench} from 'lucide-react';
+import {Bot, Check, Code2, Copy, Download, FileCode2, Play, Wrench} from 'lucide-react';
 
 export default function App() {
-  const [code, setCode] = useState<string>('');
+  const [htmlCode, setHtmlCode] = useState<string>('');
+  const [botAiCode, setBotAiCode] = useState<string>('');
+  const [activeFile, setActiveFile] = useState<'html' | 'bot'>('html');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
@@ -11,14 +13,20 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetch('/arena-fixed.html')
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    Promise.all([
+      fetch('/arena-fixed.html').then((res) => {
+        if (!res.ok) throw new Error(`HTML HTTP ${res.status}`);
         return res.text();
-      })
-      .then((txt) => {
+      }),
+      fetch('/bot-ai.js').then((res) => {
+        if (!res.ok) throw new Error(`Bot AI HTTP ${res.status}`);
+        return res.text();
+      }),
+    ])
+      .then(([htmlTxt, botTxt]) => {
         if (active) {
-          setCode(txt);
+          setHtmlCode(htmlTxt);
+          setBotAiCode(botTxt);
           setLoading(false);
         }
       })
@@ -32,6 +40,9 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const code = activeFile === 'html' ? htmlCode : botAiCode;
+  const fileName = activeFile === 'html' ? 'arena.html' : 'bot-ai.js';
 
   const handleCopy = async () => {
     if (!code) return;
@@ -58,11 +69,12 @@ export default function App() {
 
   const handleDownload = () => {
     if (!code) return;
-    const blob = new Blob([code], {type: 'text/html;charset=utf-8'});
+    const mime = activeFile === 'html' ? 'text/html;charset=utf-8' : 'application/javascript;charset=utf-8';
+    const blob = new Blob([code], {type: mime});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'arena.html';
+    a.download = fileName;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -84,9 +96,9 @@ export default function App() {
             <Wrench className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-base font-bold leading-tight text-white">Арена — готовый файл и 35 Гц сервер</h1>
+            <h1 className="text-base font-bold leading-tight text-white">Арена — 3D игра, карты и ИИ ботов</h1>
             <p className="text-xs text-slate-400">
-              Онлайн-синхронизация 35 Гц + 60 FPS интерполяция, прицел за курсором и управление мышью от 1-го лица
+              Плотные 3D-модели, увеличенные биомные карты, тактический ИИ (bot-ai.js) со сложностью и 35 Гц сервер
             </p>
           </div>
         </div>
@@ -122,7 +134,7 @@ export default function App() {
             className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-40"
           >
             {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-            {copied ? 'Скопировано!' : 'Скопировать всё'}
+            {copied ? 'Скопировано!' : `Скопировать ${fileName}`}
           </button>
 
           <button
@@ -132,7 +144,7 @@ export default function App() {
             className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 py-2 text-xs font-semibold text-white transition hover:bg-white/15 disabled:opacity-40"
           >
             <Download className="h-4 w-4" />
-            Скачать .html
+            Скачать {fileName}
           </button>
         </div>
       </header>
@@ -140,7 +152,7 @@ export default function App() {
       <main className="relative flex-1 overflow-hidden p-3">
         {loading && (
           <div className="flex h-full items-center justify-center text-sm text-slate-400">
-            Загрузка исправленного файла...
+            Загрузка файлов игры...
           </div>
         )}
         {error && (
@@ -150,10 +162,34 @@ export default function App() {
         )}
         {!loading && !error && tab === 'code' && (
           <div className="flex h-full flex-col gap-2">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>
-                Строк: {code.split('\n').length} · Размер: {(code.length / 1024).toFixed(1)} КБ
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <div className="flex items-center gap-2">
+                <div className="flex rounded-lg border border-white/10 bg-black/30 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveFile('html')}
+                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                      activeFile === 'html' ? 'bg-white/15 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <FileCode2 className="h-3.5 w-3.5" />
+                    arena-fixed.html
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveFile('bot')}
+                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                      activeFile === 'bot' ? 'bg-amber-500/25 text-amber-200' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Bot className="h-3.5 w-3.5" />
+                    bot-ai.js
+                  </button>
+                </div>
+                <span>
+                  Строк: {code.split('\n').length} · Размер: {(code.length / 1024).toFixed(1)} КБ
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={handleSelectAll}
