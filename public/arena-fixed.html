@@ -16,6 +16,7 @@
 
   /* ---------- прицел по центру, умный курсор и онлайн-режим ---------- */
   body.desktop.ingame canvas#c { cursor: default; }
+  body.desktop.ingame canvas#c.cursor-reticle { cursor: none; }
   body.desktop.ingame canvas#c.cursor-aim { cursor: crosshair; }
   body.desktop.ingame canvas#c.cursor-pointer { cursor: pointer; }
   body.desktop.ingame.fpv canvas#c { cursor: none; }
@@ -1404,6 +1405,9 @@
   let netSendAccum = 0;
   let nearModeBtn = false;
   let reticleTargetLock = false;
+  let myId = null;
+  let wsMoveAccum = 0;
+  let lastSentX = 0, lastSentZ = 0, lastSentRot = 0, lastSentHp = -1, lastSentWeapon = null, lastSentDead = false, lastSentHeartbeat = 0;
 
   function logOnline(msg) {
     const el = $('onLog');
@@ -1433,7 +1437,8 @@
     const hudTxt = $('onlineHudText');
     if (hudTxt) {
       const activeCount = 1 + Array.from(remotePlayers.values()).filter(r => time - r.lastSeen <= 6).length;
-      hudTxt.textContent = `Комната ${onlineCfg.room || 'ARENA1'} · Игроков: ${activeCount}` + (onlineWs && onlineWs.readyState === 1 ? ' · WS' : ' · Локальная сеть');
+      const wsActive = onlineWs && onlineWs.readyState === 1;
+      hudTxt.textContent = `Комната ${onlineCfg.room || 'ARENA1'} · Игроков: ${activeCount}` + (wsActive ? ' · Сервер 35 Гц' : ' · Локальная сеть');
     }
   }
 
@@ -1441,7 +1446,7 @@
     if (!onlineEnabled || !onlineConnected) return;
     const payload = Object.assign({
       type: pkt.type,
-      sender: onlineClientId,
+      sender: myId || onlineClientId,
       nick: playerNick || 'Игрок',
       room: onlineCfg.room || 'ARENA1',
       skin: save.skin,
@@ -1449,31 +1454,90 @@
     }, pkt);
     if (onlineWs && onlineWs.readyState === 1) {
       try { onlineWs.send(JSON.stringify(payload)); } catch (e) {}
-    }
-    if (onlineBc) {
+    } else if (onlineBc) {
       try { onlineBc.postMessage(payload); } catch (e) {}
     }
   }
 
-  function handleOnlinePacket(pkt) {
-    if (!pkt || !pkt.sender || pkt.sender === onlineClientId) return;
-    if (pkt.room && onlineCfg.room && pkt.room !== onlineCfg.room) return;
-    if (pkt.type === 'hello' || pkt.type === 'state') {
-      const prev = remotePlayers.get(pkt.sender) || {};
-      remotePlayers.set(pkt.sender, {
-        id: pkt.sender,
-        nick: pkt.nick || prev.nick || 'Игрок',
-        skin: pkt.skin || prev.skin || 'cube',
-        x: typeof pkt.x === 'number' ? pkt.x : (prev.x || 0),
-        z: typeof pkt.z === 'number' ? pkt.z : (prev.z || 0),
-        heading: typeof pkt.heading === 'number' ? pkt.heading : (prev.heading || 0),
-        hp: typeof pkt.hp === 'number' ? pkt.hp : (prev.hp || 100),
-        maxHp: typeof pkt.maxHp === 'number' ? pkt.maxHp : (prev.maxHp || 100),
-        weapon: pkt.weapon !== undefined ? pkt.weapon : (prev.weapon || null),
+  function upsertRemotePlayer(id, pkt) {
+    if (!id || id === myId || id === onlineClientId) return;
+    const prev = remotePlayers.get(id);
+    const nx = typeof pkt.x === 'number' ? pkt.x : (prev ? prev.targetX : 0);
+    const ny = typeof pkt.y === 'number' ? pkt.y : (prev ? prev.targetY : (skinById(pkt.skin || 'cube').hh || 0.5));
+    const nz = typeof pkt.z === 'number' ? pkt.z : (prev ? prev.targetZ : 0);
+    const nRot = typeof pkt.rot === 'number' ? pkt.rot : (typeof pkt.heading === 'number' ? pkt.heading : (prev ? prev.targetRot : 0));
+    const nvx = typeof pkt.vx === 'number' ? pkt.vx : (prev ? (nx - prev.targetX) / Math.max(0.016, time - prev.lastPacketAt) : 0);
+    const nvz = typeof pkt.vz === 'number' ? pkt.vz : (prev ? (nz - prev.targetZ) / Math.max(0.016, time - prev.lastPacketAt) : 0);
+
+    if (!prev) {
+      remotePlayers.set(id, {
+        id,
+        nick: pkt.nick || 'Игрок',
+        skin: pkt.skin || 'cube',
+        x: nx,
+        y: ny,
+        z: nz,
+        rot: nRot,
+        heading: nRot,
+        targetX: nx,
+        targetY: ny,
+        targetZ: nz,
+        targetRot: nRot,
+        vx: clamp(nvx || 0, -25, 25),
+        vz: clamp(nvz || 0, -25, 25),
+        hp: typeof pkt.hp === 'number' ? pkt.hp : 100,
+        maxHp: typeof pkt.maxHp === 'number' ? pkt.maxHp : 100,
+        weapon: pkt.weapon !== undefined ? pkt.weapon : null,
         dead: !!pkt.dead,
-        flash: prev.flash || 0,
-        lastSeen: time
+        flash: 0,
+        lastSeen: time,
+        lastPacketAt: time
       });
+    } else {
+      prev.nick = pkt.nick || prev.nick;
+      prev.skin = pkt.skin || prev.skin;
+      prev.targetX = nx;
+      prev.targetY = ny;
+      prev.targetZ = nz;
+      prev.targetRot = nRot;
+      prev.vx = clamp(nvx || 0, -25, 25);
+      prev.vz = clamp(nvz || 0, -25, 25);
+      if (typeof pkt.hp === 'number') prev.hp = pkt.hp;
+      if (typeof pkt.maxHp === 'number') prev.maxHp = pkt.maxHp;
+      if (pkt.weapon !== undefined) prev.weapon = pkt.weapon;
+      if (typeof pkt.dead === 'boolean') prev.dead = pkt.dead;
+      prev.lastSeen = time;
+      prev.lastPacketAt = time;
+    }
+  }
+
+  function handleOnlinePacket(pkt) {
+    if (!pkt || !pkt.type) return;
+    if (pkt.type === 'init') {
+      myId = pkt.id || myId;
+      logOnline('Сервер готов (ID: ' + myId + ', ' + (pkt.tickHz || 35) + ' Гц)');
+      return;
+    }
+    if (pkt.type === 'world_state' && Array.isArray(pkt.players)) {
+      const seenIds = new Set();
+      for (let i = 0; i < pkt.players.length; i++) {
+        const pl = pkt.players[i];
+        if (!pl || !pl.id || pl.id === myId || pl.id === onlineClientId) continue;
+        seenIds.add(pl.id);
+        upsertRemotePlayer(pl.id, pl);
+      }
+      remotePlayers.forEach((_, id) => {
+        if (!seenIds.has(id)) remotePlayers.delete(id);
+      });
+      renderOnlinePeers();
+      return;
+    }
+    const senderId = pkt.id || pkt.sender;
+    if (!senderId || senderId === myId || senderId === onlineClientId) return;
+    if (pkt.room && onlineCfg.room && pkt.room !== onlineCfg.room) return;
+
+    if (pkt.type === 'hello' || pkt.type === 'state' || pkt.type === 'move' || pkt.type === 'player_joined') {
+      upsertRemotePlayer(senderId, pkt);
       renderOnlinePeers();
     } else if (pkt.type === 'shot' && state === 'play' && !paused) {
       if (typeof pkt.x === 'number' && typeof pkt.z === 'number' && typeof pkt.dx === 'number' && typeof pkt.dz === 'number') {
@@ -1482,13 +1546,37 @@
           sp: pkt.sp || 20, dmg: darkMode ? 1 : Math.min(25, Math.round((pkt.dmg || 15) * 0.6)),
           life: 2.2, fromRemote: true
         });
+        sfx.shot();
       }
-    } else if (pkt.type === 'hit' && pkt.targetId === onlineClientId && state === 'play' && !paused) {
+    } else if (pkt.type === 'action') {
+      const rp = remotePlayers.get(senderId);
+      if (rp) {
+        rp.flash = 0.18;
+        rp.lastSeen = time;
+        addSparks(rp.x, (rp.y || 0.5) + 0.3, rp.z, '#ff9f43', 5, 4);
+        if (pkt.action === 'hit') {
+          sfx.swing();
+          if (state === 'play' && !paused && Math.hypot(player.x - rp.x, player.z - rp.z) < 2.5) {
+            hurtPlayer(12);
+          }
+        }
+      }
+    } else if (pkt.type === 'hit' && (pkt.targetId === myId || pkt.targetId === onlineClientId) && state === 'play' && !paused) {
       hurtPlayer(Math.max(5, Math.round(pkt.dmg || 14)));
-    } else if (pkt.type === 'bye') {
-      remotePlayers.delete(pkt.sender);
+    } else if (pkt.type === 'bye' || pkt.type === 'player_left') {
+      remotePlayers.delete(senderId);
       renderOnlinePeers();
     }
+  }
+
+  function resolveWsUrl(customUrl, room) {
+    const trimmed = (customUrl || '').trim();
+    if (trimmed && /^wss?:\/\//i.test(trimmed)) {
+      return trimmed.includes('?') ? (trimmed + '&room=' + encodeURIComponent(room)) : (trimmed + '?room=' + encodeURIComponent(room));
+    }
+    const proto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
+    const host = window.location.host || 'localhost:3000';
+    return `${proto}//${host}/ws?room=${encodeURIComponent(room)}`;
   }
 
   function connectOnline(customUrl, customRoom) {
@@ -1505,44 +1593,53 @@
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         onlineBc = new BroadcastChannel('arena_online_room_' + room);
-        onlineBc.onmessage = (ev) => handleOnlinePacket(ev.data);
+        onlineBc.onmessage = (ev) => {
+          if (!onlineWs || onlineWs.readyState !== 1) handleOnlinePacket(ev.data);
+        };
       } catch (e) {}
     }
 
-    if (wsUrl) {
-      try {
-        const fullUrl = wsUrl.includes('?') ? (wsUrl + '&room=' + encodeURIComponent(room)) : (wsUrl + '?room=' + encodeURIComponent(room));
-        onlineWs = new WebSocket(fullUrl);
-        onlineWs.onopen = () => {
-          onlineConnected = true;
-          if ($('onConnStatus')) $('onConnStatus').textContent = 'Статус: Подключено к серверу (' + room + ')';
-          logOnline('Соединение с сервером установлено: ' + wsUrl);
-          sendOnlinePacket({ type: 'hello', x: player.x, z: player.z, heading: player.heading, hp: player.hp, maxHp: MAXHP, weapon: sel });
-          renderOnlinePeers();
-        };
-        onlineWs.onmessage = (ev) => {
-          try { handleOnlinePacket(JSON.parse(ev.data)); } catch (err) {}
-        };
-        onlineWs.onclose = () => {
-          logOnline('WebSocket закрыт — активен резервный канал вкладок.');
-          if ($('onConnStatus') && onlineEnabled) $('onConnStatus').textContent = 'Статус: Локальный канал (' + room + ')';
-          renderOnlinePeers();
-        };
-        onlineWs.onerror = () => {
-          logOnline('Не удалось открыть WebSocket (проверьте URL/TLS сервера).');
-        };
-      } catch (e) {
-        logOnline('Ошибка инициализации WebSocket: ' + e.message);
-      }
+    const targetWs = resolveWsUrl(wsUrl, room);
+    try {
+      onlineWs = new WebSocket(targetWs);
+      onlineWs.onopen = () => {
+        onlineConnected = true;
+        if ($('onConnStatus')) $('onConnStatus').textContent = 'Статус: Подключено (' + room + ' · 35 Гц)';
+        logOnline('Подключено к серверу: ' + targetWs);
+        const py = (skinById(save.skin).hh || 0.5) + Math.abs(Math.sin(player.bob)) * 0.22 * player.speed;
+        onlineWs.send(JSON.stringify({
+          type: 'join',
+          room,
+          nick: playerNick || 'Игрок',
+          skin: save.skin,
+          x: player.x,
+          y: py,
+          z: player.z,
+          rot: player.heading,
+          hp: player.hp,
+          maxHp: MAXHP,
+          dead: state !== 'play'
+        }));
+        renderOnlinePeers();
+      };
+      onlineWs.onmessage = (ev) => {
+        try { handleOnlinePacket(JSON.parse(ev.data)); } catch (err) {}
+      };
+      onlineWs.onclose = () => {
+        logOnline('WebSocket закрыт — активен резервный канал вкладок.');
+        if ($('onConnStatus') && onlineEnabled) $('onConnStatus').textContent = 'Статус: Локальный канал (' + room + ')';
+        renderOnlinePeers();
+      };
+      onlineWs.onerror = () => {
+        logOnline('WebSocket недоступен — используется резервный локальный канал.');
+      };
+    } catch (e) {
+      logOnline('Ошибка инициализации WebSocket: ' + e.message);
     }
 
     if ($('onConnStatus')) {
-      $('onConnStatus').textContent = wsUrl
-        ? ('Статус: Подключение к ' + room + '...')
-        : ('Статус: Готово к бою в комнате ' + room);
+      $('onConnStatus').textContent = 'Статус: Подключение к ' + room + '...';
     }
-    logOnline('Комната «' + room + '» готова.');
-    sendOnlinePacket({ type: 'hello', x: player.x, z: player.z, heading: player.heading, hp: player.hp, maxHp: MAXHP, weapon: sel });
     renderOnlinePeers();
   }
 
@@ -1560,6 +1657,7 @@
     }
     onlineConnected = false;
     onlineEnabled = false;
+    myId = null;
     remotePlayers.clear();
     document.body.classList.remove('online-active');
     if (!silent) {
@@ -1571,31 +1669,43 @@
 
   function updateSmartCursor(clientX, clientY) {
     if (!isDesk() || state !== 'play' || paused) {
-      cv.classList.remove('cursor-aim', 'cursor-pointer');
+      cv.classList.remove('cursor-aim', 'cursor-pointer', 'cursor-reticle');
       if ($('fpBtn')) $('fpBtn').classList.remove('near-mode');
       return;
     }
-    const fpBtn = $('fpBtn');
-    let near = false;
-    if (fpBtn) {
-      const r = fpBtn.getBoundingClientRect();
-      const cx = (r.left + r.right) * 0.5;
-      const cy = (r.top + r.bottom) * 0.5;
-      const dist = Math.hypot((clientX ?? mx) - cx, (clientY ?? my) - cy);
-      near = dist <= 88;
-      fpBtn.classList.toggle('near-mode', near);
+    const cxPos = clientX ?? mx, cyPos = clientY ?? my;
+    let overUi = false;
+    const uiIds = ['fpBtn', 'pauseBtn', 'camBtn', 'spBtn', 'aimBtn', 'slots'];
+    let nearFp = false;
+    for (let i = 0; i < uiIds.length; i++) {
+      const el = $(uiIds[i]);
+      if (!el || el.offsetParent === null) continue;
+      const r = el.getBoundingClientRect();
+      const pad = uiIds[i] === 'fpBtn' ? 28 : 10;
+      if (cxPos >= r.left - pad && cxPos <= r.right + pad && cyPos >= r.top - pad && cyPos <= r.bottom + pad) {
+        overUi = true;
+        if (uiIds[i] === 'fpBtn') nearFp = true;
+      }
     }
-    nearModeBtn = near;
-    cv.classList.toggle('cursor-pointer', near);
-    cv.classList.toggle('cursor-aim', !near && fpv);
+    if ($('fpBtn')) $('fpBtn').classList.toggle('near-mode', nearFp);
+    nearModeBtn = overUi;
+    cv.classList.toggle('cursor-pointer', overUi);
+    cv.classList.toggle('cursor-reticle', !overUi);
+    cv.classList.remove('cursor-aim');
   }
 
   function updateCenterAimAndFirstPersonCamera(dt) {
     const reticle = $('aimReticle');
+    const showReticle = state === 'play' && !paused && (fpv || (isDesk() && !nearModeBtn));
     if (reticle) {
-      reticle.style.left = '50%';
-      reticle.style.top = '50%';
-      reticle.classList.toggle('show', state === 'play' && !paused && fpv);
+      if (fpv) {
+        reticle.style.left = '50%';
+        reticle.style.top = '50%';
+      } else {
+        reticle.style.left = mx + 'px';
+        reticle.style.top = my + 'px';
+      }
+      reticle.classList.toggle('show', showReticle);
     }
     document.body.classList.toggle('fpv', state === 'play' && !paused && fpv);
 
@@ -1638,138 +1748,48 @@
     }
   }
 
-  // ================= КЛИЕНТСКИЙ WEBSOCKET МУЛЬТИПЛЕЕР (WS + REMOTE PLAYERS) =================
-  let socket = null;
-  let myId = null;
-  let wsMoveAccum = 0;
+  // ================= КЛИЕНТСКИЙ WEBSOCKET МУЛЬТИПЛЕЕР (35 Гц + ИНТЕРПОЛЯЦИЯ 60+ FPS) =================
+  function sendWsMove(force = false) {
+    if (!onlineEnabled || !onlineConnected) return;
+    const py = (skinById(save.skin).hh || 0.5) + Math.abs(Math.sin(player.bob)) * 0.22 * player.speed;
+    const changed = force
+      || Math.abs(player.x - lastSentX) > 0.004
+      || Math.abs(player.z - lastSentZ) > 0.004
+      || Math.abs(player.heading - lastSentRot) > 0.005
+      || Math.round(player.hp) !== Math.round(lastSentHp)
+      || sel !== lastSentWeapon
+      || (state !== 'play') !== lastSentDead;
+    if (!changed && (time - lastSentHeartbeat) < 0.25) return;
 
-  function ensureWsRemoteEntry(id, extra = {}) {
-    if (!id || id === myId || id === onlineClientId) return null;
-    let entry = remotePlayers.get(id);
-    if (!entry) {
-      entry = {
-        id,
-        nick: extra.nick || ('Игрок_' + id),
-        skin: extra.skin || 'cube',
-        x: extra.x ?? 0,
-        y: extra.y ?? 0.5,
-        z: extra.z ?? 0,
-        rot: extra.rot ?? 0,
-        heading: extra.rot ?? 0,
-        hp: 100,
-        maxHp: 100,
-        weapon: null,
-        dead: false,
-        flash: 0,
-        lastSeen: time
-      };
-      remotePlayers.set(id, entry);
-    } else {
-      if (extra.nick) entry.nick = extra.nick;
-      if (extra.skin) entry.skin = extra.skin;
-      entry.lastSeen = time;
-    }
-    return entry;
-  }
+    const dtMove = Math.max(0.016, time - lastSentHeartbeat);
+    const vx = Math.round(((player.x - lastSentX) / dtMove) * 100) / 100;
+    const vz = Math.round(((player.z - lastSentZ) / dtMove) * 100) / 100;
+    lastSentX = player.x;
+    lastSentZ = player.z;
+    lastSentRot = player.heading;
+    lastSentHp = player.hp;
+    lastSentWeapon = sel;
+    lastSentDead = state !== 'play';
+    lastSentHeartbeat = time;
 
-  function connectSocketRelay(roomCode) {
-    const cleanRoom = (roomCode || 'ARENA1').trim().toUpperCase().slice(0, 16) || 'ARENA1';
-    const proto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
-    const host = window.location.host || 'localhost:3000';
-    const wsUrl = `${proto}//${host}`;
-
-    if (socket) {
-      try { socket.onclose = null; socket.close(); } catch (e) {}
-      socket = null;
-    }
-
-    try {
-      socket = new WebSocket(wsUrl);
-      socket.onopen = () => {
-        onlineEnabled = true;
-        onlineConnected = true;
-        document.body.classList.add('online-active');
-        if ($('onConnStatus')) $('onConnStatus').textContent = 'Подключено';
-        logOnline('WebSocket подключен: ' + wsUrl + ' (комната ' + cleanRoom + ')');
-        socket.send(JSON.stringify({
-          type: 'join',
-          room: cleanRoom,
-          nick: playerNick || 'Игрок',
-          skin: save.skin
-        }));
-      };
-      socket.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (!msg || !msg.type) return;
-          if (msg.type === 'init') {
-            myId = msg.id;
-            logOnline('Получен сетевой ID: ' + myId);
-          } else if (msg.type === 'player_joined') {
-            ensureWsRemoteEntry(msg.id, msg);
-            logOnline('Игрок вошёл: ' + (msg.nick || msg.id));
-            renderOnlinePeers();
-          } else if (msg.type === 'player_left') {
-            remotePlayers.delete(msg.id);
-            logOnline('Игрок вышел: ' + msg.id);
-            renderOnlinePeers();
-          } else if (msg.type === 'move') {
-            const rp = ensureWsRemoteEntry(msg.id, msg);
-            if (rp) {
-              if (typeof msg.x === 'number') rp.x = msg.x;
-              if (typeof msg.y === 'number') rp.y = msg.y;
-              if (typeof msg.z === 'number') rp.z = msg.z;
-              const rVal = (typeof msg.rot === 'number') ? msg.rot : (typeof msg.heading === 'number' ? msg.heading : rp.rot);
-              rp.rot = rVal;
-              rp.heading = rVal;
-              rp.lastSeen = time;
-            }
-          } else if (msg.type === 'action') {
-            const rp = ensureWsRemoteEntry(msg.id, msg);
-            if (rp) {
-              rp.flash = 0.2;
-              rp.lastSeen = time;
-              addSparks(rp.x, (rp.y || 0.5) + 0.3, rp.z, '#ff9f43', 5, 4);
-              if (msg.action === 'hit') {
-                sfx.swing();
-                if (state === 'play' && !paused && Math.hypot(player.x - rp.x, player.z - rp.z) < 2.6) {
-                  hurtPlayer(12);
-                }
-              }
-            }
-          }
-        } catch (err) {}
-      };
-      socket.onclose = () => {
-        if ($('onConnStatus') && socket) $('onConnStatus').textContent = 'Отключено от WS';
-      };
-      socket.onerror = () => {
-        logOnline('WS-сервер недоступен (работает локальный режим).');
-      };
-    } catch (e) {}
-  }
-
-  function sendWsMove() {
-    if (!socket || socket.readyState !== 1) return;
-    try {
-      const py = (skinById(save.skin).hh || 0.5) + Math.abs(Math.sin(player.bob)) * 0.22 * player.speed;
-      socket.send(JSON.stringify({
-        type: 'move',
-        x: player.x,
-        y: py,
-        z: player.z,
-        rot: player.heading,
-        nick: playerNick || 'Игрок',
-        skin: save.skin
-      }));
-    } catch (e) {}
+    sendOnlinePacket({
+      type: 'move',
+      x: Math.round(player.x * 1000) / 1000,
+      y: Math.round(py * 1000) / 1000,
+      z: Math.round(player.z * 1000) / 1000,
+      vx: clamp(vx, -25, 25),
+      vz: clamp(vz, -25, 25),
+      rot: Math.round(player.heading * 1000) / 1000,
+      hp: Math.round(player.hp),
+      maxHp: MAXHP,
+      weapon: sel,
+      dead: lastSentDead
+    });
   }
 
   function sendWsAction(actionName = 'hit') {
-    if (!socket || socket.readyState !== 1) return;
-    try {
-      socket.send(JSON.stringify({ type: 'action', action: actionName }));
-    } catch (e) {}
+    if (!onlineEnabled || !onlineConnected) return;
+    sendOnlinePacket({ type: 'action', action: actionName });
   }
 
   let state = 'menu', paused = false;
@@ -2479,7 +2499,7 @@
     }
   }
 
-  let aimDragged = false, aimAng = 0, aimTurn = 0, mAim = false, mx = 0, my = 0;
+  let aimDragged = false, aimAng = 0, aimTurn = 0, mAim = false, mx = window.innerWidth / 2, my = window.innerHeight / 2, lastFpMx = null, lastFpMy = null, lastAimMx = null;
   function relXY(e, el) {
     const r = el.getBoundingClientRect();
     return rotOn ? [e.clientY - r.top, r.right - e.clientX] : [e.clientX - r.left, e.clientY - r.top];
@@ -2500,8 +2520,12 @@
       if (aimOn && !manual && !fpv) { const t = findTarget(w.range); if (t) player.heading = Math.atan2(t.x - player.x, t.z - player.z); }
       const fx_ = Math.sin(player.heading), fz_ = Math.cos(player.heading);
       if (w.ammo) ammoMap[sel]--;
+      const shotDmg = w.dmg * (CHR().rdmg || 1);
       bullets.push({ x: player.x + fx_ * 0.8, z: player.z + fz_ * 0.8, dir: [fx_, fz_], speed: w.speed, dist: 0, range: w.range,
-        dmg: w.dmg * (CHR().rdmg || 1), key: sel, pierce: !!w.pierce, hit: [], back: false, homing: !!w.homing, aoe: w.aoe || 0 });
+        dmg: shotDmg, key: sel, pierce: !!w.pierce, hit: [], back: false, homing: !!w.homing, aoe: w.aoe || 0 });
+      if (onlineEnabled && onlineConnected) {
+        sendOnlinePacket({ type: 'shot', x: player.x + fx_ * 0.85, z: player.z + fz_ * 0.85, dx: fx_, dz: fz_, sp: w.speed, dmg: shotDmg });
+      }
       if (sel === 'gun') sfx.shot(); else sfx.swing();
       addSparks(player.x + fx_ * 0.9, 0.7, player.z + fz_ * 0.9, '#ffe27a', 3, 3);
       player.swing = { t: 0, dur: 0.12 }; refreshHUD();
@@ -2512,8 +2536,18 @@
       player.swing = { t: 0, dur: 0.18 };
       for (const b of bots) if (!b.dead && inArc(b.x, b.z, w, b.boss ? 1.4 : 0)) damageBot(b, w.dmg * (CHR().mel || 1), fx_, fz_);
       for (const c of chests.slice()) if (inArc(c.x, c.z, w)) damageChest(c, w.dmg * (CHR().mel || 1));
+      if (onlineEnabled && onlineConnected) {
+        remotePlayers.forEach((rp) => {
+          if (rp.dead || time - rp.lastSeen > 6) return;
+          if (inArc(rp.x, rp.z, w, 0.25)) {
+            rp.flash = 0.18;
+            addSparks(rp.x, 0.7, rp.z, '#7bdff2', 4);
+            sendOnlinePacket({ type: 'hit', targetId: rp.id, dmg: Math.round(w.dmg * (CHR().mel || 1) * dmgMul()) });
+          }
+        });
+      }
+      sendWsAction('hit');
     }
-    sendWsAction('hit');
     atkCd = w.cd;
   }
 
@@ -2629,38 +2663,21 @@
     } else player.speed += (0 - player.speed) * Math.min(1, 10 * dt);
 
     if (isDesk() && !fpv && !aimDragged) {
-      const nx = clamp((mx - W / 2) / (W * 0.45), -1, 1);
-      const ny = clamp((my - H / 2) / (H * 0.45), -1, 1);
-      const s = save.sens || 1;
-      if (Math.abs(nx) > 0.14) {
-        const turn = (Math.abs(nx) - 0.14) / 0.86;
-        camYaw += Math.sign(nx) * (turn * turn) * 2.5 * s * dt;
-      }
-      const targetPitch = clamp(1.05 + ny * 0.28, 0.72, 1.35);
-      pTD += (targetPitch - pTD) * Math.min(1, 8 * dt);
-      setPitch(pTD);
       const gp = groundAt(mx, my);
       if (gp) {
-        let df = Math.atan2(gp[0] - player.x, gp[1] - player.z) - player.heading;
-        while (df > PI) df -= TAU;
-        while (df < -PI) df += TAU;
-        player.heading += df * Math.min(1, 18 * dt);
+        player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z);
       }
+      setPitch(pTD);
     } else if (isDesk() && fpv) {
       const s = save.sens || 1;
-      if (document.pointerLockElement === cv) {
-        setPitch(pFP);
-      } else {
-        const nx = clamp((mx - W / 2) / (W * 0.42), -1, 1);
-        const ny = clamp((my - H / 2) / (H * 0.42), -1, 1);
-        if (Math.abs(nx) > 0.06) {
-          const turn = (Math.abs(nx) - 0.06) / 0.94;
-          player.heading += Math.sign(nx) * (turn * turn) * 3.4 * s * dt;
+      if (document.pointerLockElement !== cv) {
+        const nx = clamp((mx - W / 2) / (W * 0.5), -1, 1);
+        if (Math.abs(nx) > 0.88) {
+          const edge = (Math.abs(nx) - 0.88) / 0.12;
+          player.heading += Math.sign(nx) * edge * 2.4 * s * dt;
         }
-        const targetFP = clamp(0.1 + ny * 0.52, -0.45, 0.75);
-        pFP += (targetFP - pFP) * Math.min(1, 14 * dt);
-        setPitch(pFP);
       }
+      setPitch(pFP);
     }
     if (aimDragged) player.heading = aimAng;
     if (aimOn && !aimDragged && curW().kind === 'proj') {
@@ -2972,24 +2989,38 @@
     }
     for (let i = texts.length - 1; i >= 0; i--) { texts[i].y += dt * 1.4; texts[i].life -= dt; if (texts[i].life <= 0) texts.splice(i, 1); }
 
+    // Плавная 60+ FPS интерполяция и экстраполяция удалённых игроков по снапшотам сервера
+    const interpAlpha = 1 - Math.exp(-24 * dt);
+    const rotAlpha = 1 - Math.exp(-26 * dt);
+    remotePlayers.forEach((rp, id) => {
+      if (time - rp.lastSeen > 8) {
+        remotePlayers.delete(id);
+        return;
+      }
+      if (rp.flash > 0) rp.flash = Math.max(0, rp.flash - dt);
+      const lead = Math.min(0.08, Math.max(0, time - (rp.lastPacketAt || rp.lastSeen)));
+      const tx = (rp.targetX ?? rp.x) + (rp.vx || 0) * lead;
+      const ty = rp.targetY ?? rp.y ?? 0.5;
+      const tz = (rp.targetZ ?? rp.z) + (rp.vz || 0) * lead;
+      rp.x += (tx - rp.x) * interpAlpha;
+      rp.y = (rp.y ?? ty) + (ty - (rp.y ?? ty)) * interpAlpha;
+      rp.z += (tz - rp.z) * interpAlpha;
+      let dRot = (rp.targetRot ?? rp.rot ?? 0) - (rp.rot ?? 0);
+      while (dRot > PI) dRot -= TAU;
+      while (dRot < -PI) dRot += TAU;
+      rp.rot = (rp.rot ?? 0) + dRot * rotAlpha;
+      rp.heading = rp.rot;
+    });
+
     updateCenterAimAndFirstPersonCamera(dt);
     updateCam(false);
     updateBars();
 
     if (onlineEnabled && onlineConnected) {
       netSendAccum += dt;
-      if (netSendAccum >= 0.08) {
+      if (netSendAccum >= 0.028) {
         netSendAccum = 0;
-        sendOnlinePacket({
-          type: 'state',
-          x: player.x,
-          z: player.z,
-          heading: player.heading,
-          hp: player.hp,
-          maxHp: MAXHP,
-          weapon: sel,
-          dead: state !== 'play'
-        });
+        sendWsMove(false);
         renderOnlinePeers();
       }
     }
@@ -3029,22 +3060,38 @@
     if (fpv) return;
     const w = curW(), strong = aimDragged;
     const hx = Math.sin(player.heading), hz = Math.cos(player.heading);
+    const gp = isDesk() && !aimDragged ? groundAt(mx, my) : null;
+    const curDist = gp ? Math.hypot(gp[0] - player.x, gp[1] - player.z) : w.range;
     if (w.kind === 'proj') {
-      const ex = player.x + hx * w.range, ez2 = player.z + hz * w.range;
+      const lineDist = gp ? Math.max(1.2, Math.min(w.range, curDist)) : w.range;
+      const ex = player.x + hx * lineDist, ez2 = player.z + hz * lineDist;
       ctx.lineCap = 'round';
-      ctx.beginPath(); line3([player.x + hx, 0.05, player.z + hz], [ex, 0.05, ez2]);
+      ctx.beginPath(); line3([player.x + hx * 0.7, 0.05, player.z + hz * 0.7], [ex, 0.05, ez2]);
       ctx.setLineDash([strong ? 16 : 10, strong ? 10 : 9]);
       ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = strong ? 10 : 6; ctx.stroke();
-      ctx.strokeStyle = aimOn ? 'rgba(255,100,100,0.95)' : (strong ? 'rgba(255,255,255,0.98)' : 'rgba(255,255,255,0.7)'); ctx.lineWidth = strong ? 6 : 3.5; ctx.stroke();
+      ctx.strokeStyle = reticleTargetLock ? 'rgba(255,77,77,0.98)' : (aimOn ? 'rgba(255,120,120,0.95)' : (strong ? 'rgba(255,255,255,0.98)' : 'rgba(255,220,120,0.85)'));
+      ctx.lineWidth = strong ? 6 : 3.5; ctx.stroke();
       ctx.setLineDash([]);
-      pathPts(circle3(ex, ez2, strong ? 0.7 : 0.5, 0.05, 12)); ctx.closePath();
-      ctx.fillStyle = strong ? 'rgba(255,209,102,0.35)' : 'rgba(255,209,102,0.15)'; ctx.fill();
-      ctx.strokeStyle = 'rgba(255,209,102,0.95)'; ctx.lineWidth = strong ? 4 : 2.5; ctx.stroke();
+      pathPts(circle3(ex, ez2, strong ? 0.7 : 0.48, 0.05, 14)); ctx.closePath();
+      ctx.fillStyle = reticleTargetLock ? 'rgba(255,77,77,0.3)' : (strong ? 'rgba(255,209,102,0.35)' : 'rgba(255,209,102,0.18)'); ctx.fill();
+      ctx.strokeStyle = reticleTargetLock ? '#ff4d4d' : 'rgba(255,209,102,0.95)'; ctx.lineWidth = strong ? 4 : 2.5; ctx.stroke();
       if (aimOn && !strong) { const t = findTarget(w.range); if (t) { pathPts(circle3(t.x, t.z, 1.1, 0.05, 12)); ctx.closePath(); ctx.strokeStyle = '#ff5a5a'; ctx.lineWidth = 3; ctx.stroke(); } }
     } else {
-      pathPts(fanPts(player.x, player.z, player.heading, w.range * (CHR().reach || 1), w.arc, 10));
+      const mRange = w.range * (CHR().reach || 1);
+      pathPts(fanPts(player.x, player.z, player.heading, mRange, w.arc, 10));
       ctx.closePath(); ctx.fillStyle = strong ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.08)'; ctx.fill();
-      ctx.strokeStyle = strong ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.4)'; ctx.lineWidth = strong ? 4 : 2; ctx.stroke();
+      ctx.strokeStyle = strong ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.45)'; ctx.lineWidth = strong ? 4 : 2; ctx.stroke();
+      if (gp) {
+        const lineDist = Math.max(0.8, Math.min(18, curDist));
+        const ex = player.x + hx * lineDist, ez2 = player.z + hz * lineDist;
+        ctx.beginPath(); line3([player.x + hx * 0.6, 0.05, player.z + hz * 0.6], [ex, 0.05, ez2]);
+        ctx.setLineDash([7, 8]);
+        ctx.strokeStyle = reticleTargetLock ? 'rgba(255,77,77,0.9)' : 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 2.5; ctx.stroke();
+        ctx.setLineDash([]);
+        pathPts(circle3(ex, ez2, 0.36, 0.06, 12)); ctx.closePath();
+        ctx.strokeStyle = reticleTargetLock ? '#ff4d4d' : 'rgba(255,209,102,0.9)'; ctx.lineWidth = 2; ctx.stroke();
+      }
     }
   }
   function drawHeadSlots(skin) {
@@ -3091,7 +3138,6 @@
       fillPoly3(circle3(p.x, p.z, 0.9 * pulse, 0.03, 10), p.type === 'ammo' || p.type === 'coin' ? 'rgba(255,209,102,0.22)' : 'rgba(123,223,242,0.22)');
     }
     if (state === 'play') drawAim();
-    if (state === 'play' && mAim && !fpv) { const gp = groundAt(mx, my); if (gp) { pathPts(circle3(gp[0], gp[1], 0.38, 0.06, 12)); ctx.closePath(); ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2; ctx.stroke(); } }
     for (let i = 0; i < zones.length; i++) { const z = zones[i], a = 0.15 + 0.25 * Math.sin(time * 18) ** 2; fillPoly3(circle3(z.x, z.z, z.r, 0.05, 16), `rgba(255,80,80,${a})`); fillPoly3(circle3(z.x, z.z, z.r * (1 - z.t / z.max), 0.06, 16), 'rgba(255,200,80,0.35)'); }
     for (let i = 0; i < fx.length; i++) { const e = fx[i]; fillPoly3(fanPts(e.x, e.z, e.h, e.range, e.arc, 12), `rgba(${e.color},${((1 - e.t / e.dur) * 0.6).toFixed(2)})`); }
 
@@ -3238,17 +3284,6 @@
         drawEmoji('👊', 0, 2, 42);
       }
       ctx.restore();
-      // === FIRST PERSON CROSSHAIR ===
-      ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2;
-      ctx.beginPath();
-      const wObj = curW();
-      const c = Math.min(30, Math.max(16, 14 + (wObj ? (wObj.range - 10) / 2 : 0)));
-      ctx.moveTo(W / 2 - c, H / 2); ctx.lineTo(W / 2 + c, H / 2);
-      ctx.moveTo(W / 2, H / 2 - c); ctx.lineTo(W / 2, H / 2 + c);
-      ctx.closePath(); ctx.stroke();
-      // Точка в центре
-      ctx.fillStyle = '#ff6b83'; ctx.globalAlpha = 0.8;
-      ctx.beginPath(); ctx.arc(W / 2, H / 2, 4, 0, TAU); ctx.fill(); ctx.globalAlpha = 1;
     } else drawHeadSlots(skin);
 
     for (let i = 0; i < sparks.length; i++) {
@@ -3631,7 +3666,6 @@
     const u = $('onServerUrl') ? $('onServerUrl').value : '';
     const r = $('onRoomCode') ? $('onRoomCode').value : 'ARENA1';
     connectOnline(u, r);
-    connectSocketRelay(r);
   };
   if ($('onDisconnectBtn')) $('onDisconnectBtn').onclick = () => { sfx.click(); disconnectOnline(false); };
   if ($('onStartMatchBtn')) $('onStartMatchBtn').onclick = () => {
@@ -3715,8 +3749,18 @@
   atk.addEventListener('pointerup', endAtk); atk.addEventListener('pointercancel', endAtk);
 
   let lookId = null, lx = 0, ly = 0, lookMoved = false, pinchDist = 0;
+  document.addEventListener('pointerlockchange', () => {
+    lastFpMx = null;
+    lastFpMy = null;
+    if (fpv && document.pointerLockElement === cv) {
+      mx = W / 2;
+      my = H / 2;
+    }
+  });
   function toggleFpv() {
     fpv = !fpv;
+    lastFpMx = null;
+    lastFpMy = null;
     document.body.classList.toggle('fpv', fpv && state === 'play' && !paused);
     $('fpBtn').classList.toggle('on', fpv);
     if (fpv && isDesk() && state === 'play' && !paused && cv.requestPointerLock) {
@@ -3724,7 +3768,7 @@
     } else if (!fpv && document.pointerLockElement === cv && document.exitPointerLock) {
       try { document.exitPointerLock(); } catch (e) {}
     }
-    setPitch(fpv ? pFP : pTD); updateCam(true); sfx.click();
+    setPitch(fpv ? pFP : pTD); updateCam(true); updateSmartCursor(mx, my); sfx.click();
   }
   function resetCam() {
     camYaw = 0; camDist = 14; pTD = 1.05; pFP = 0.1; fol.x = player.x; fol.z = player.z;
@@ -3737,7 +3781,15 @@
       if (fpv && cv.requestPointerLock && document.pointerLockElement !== cv) {
         try { cv.requestPointerLock(); } catch (err) {}
       }
-      if (e.button === 2) { if (!fpv) { mAim = true; const gp = groundAt(p[0], p[1]); if (gp) player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z); } return; }
+      if (e.button === 2) {
+        if (!fpv) {
+          mAim = true;
+          lastAimMx = p[0];
+          const gp = groundAt(p[0], p[1]);
+          if (gp) player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z);
+        }
+        return;
+      }
       if (e.button === 0) {
         if (!fpv) { const gp = groundAt(p[0], p[1]); if (gp) player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z); }
         atkHeld = true; attack(true);
@@ -3750,20 +3802,32 @@
     if (state !== 'play' || paused) return;
     const p = relXY(e, cv);
     if (isDesk()) {
-      if (fpv && document.pointerLockElement === cv) {
-        const s = save.sens || 1;
-        player.heading += (e.movementX || 0) * 0.0024 * s;
-        pFP = clamp(pFP + (e.movementY || 0) * 0.0022 * s, -0.45, 0.75);
+      const s = save.sens || 1;
+      if (fpv) {
+        if (document.pointerLockElement === cv) {
+          player.heading += (e.movementX || 0) * 0.0026 * s;
+          pFP = clamp(pFP + (e.movementY || 0) * 0.0024 * s, -0.55, 0.85);
+          mx = W / 2; my = H / 2;
+        } else {
+          if (lastFpMx !== null && lastFpMy !== null) {
+            const dx = p[0] - lastFpMx, dy = p[1] - lastFpMy;
+            player.heading += dx * 0.0055 * s;
+            pFP = clamp(pFP + dy * 0.0042 * s, -0.55, 0.85);
+          }
+          lastFpMx = p[0]; lastFpMy = p[1];
+          mx = p[0]; my = p[1];
+        }
         setPitch(pFP);
-        mx = W / 2; my = H / 2;
       } else {
         mx = p[0]; my = p[1];
-      }
-      updateSmartCursor(mx, my);
-      if ((mAim || atkHeld) && !fpv) {
-        const gp = groundAt(p[0], p[1]);
+        if (mAim) {
+          if (lastAimMx !== null) camYaw += (p[0] - lastAimMx) * 0.0065 * s;
+          lastAimMx = p[0];
+        }
+        const gp = groundAt(mx, my);
         if (gp) player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z);
       }
+      updateSmartCursor(mx, my);
       return;
     }
     if (e.pointerId !== lookId) return;
@@ -3781,7 +3845,7 @@
     }
   });
   function endLook(e) {
-    if (isDesk()) { if (e.button === 2) mAim = false; if (e.button === 0) atkHeld = false; return; }
+    if (isDesk()) { if (e.button === 2) { mAim = false; lastAimMx = null; } if (e.button === 0) atkHeld = false; return; }
     if (e.pointerId !== lookId) return;
     if (!lookMoved && !fpv) { const gp = groundAt(lx, ly); if (gp) { player.heading = Math.atan2(gp[0] - player.x, gp[1] - player.z); attack(true); } }
     lookId = null; pinchDist = 0;
@@ -3843,11 +3907,6 @@
     }
     if (state === 'play' && !paused) {
       update(dt);
-      wsMoveAccum += dt;
-      if (wsMoveAccum >= 0.05) {
-        wsMoveAccum = 0;
-        sendWsMove();
-      }
     }
     if (state === 'play' || state === 'dead') render();
     else if ($('sMenu').classList.contains('show')) {

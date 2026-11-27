@@ -84,10 +84,9 @@ export default function App() {
             <Wrench className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-base font-bold leading-tight text-white">Арена — исправленный файл</h1>
+            <h1 className="text-base font-bold leading-tight text-white">Арена — готовый файл и 35 Гц сервер</h1>
             <p className="text-xs text-slate-400">
-              Исправлены незакрытый блок <code className="text-amber-300">if</code> в ИИ ботов и{' '}
-              <code className="text-amber-300">wObj</code> в прицеле от 1-го лица
+              Онлайн-синхронизация 35 Гц + 60 FPS интерполяция, прицел за курсором и управление мышью от 1-го лица
             </p>
           </div>
         </div>
