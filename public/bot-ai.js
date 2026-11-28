@@ -9,77 +9,81 @@
       id: 'easy',
       label: 'Новичок',
       icon: '🟢',
-      desc: 'Спокойные боты: неточный прицел, редкие уклонения, слабый напор.',
-      spdMult: 0.84,
-      dmgMult: 0.75,
-      cdMult: 1.28,
+      desc: 'Спокойные боты: невысокая скорость, неточный прицел, редкие уклонения.',
+      spdMult: 0.72,
+      maxSpd: 4.55,
+      dmgMult: 0.48,
+      cdMult: 1.55,
+      projMult: 0.60,
       aimJitter: 0.24,
       leadFactor: 0.15,
-      dodgeChance: 0.25,
-      dodgeCd: 2.1,
+      dodgeChance: 0.14,
+      dodgeCd: 2.6,
       aimEvade: 0.0,
-      retreatHp: 0.18,
-      coverSkill: 0.15,
-      flankSkill: 0.2,
-      peekSkill: 0.15,
-      reactInterval: 0.36
+      coverSkill: 0.1,
+      flankSkill: 0.18,
+      peekSkill: 0.1,
+      reactInterval: 0.38
     },
     medium: {
       id: 'medium',
       label: 'Боец',
       icon: '🟡',
-      desc: 'Сбалансированные: обходят с фланга, берут оружие, прячутся при ранении.',
-      spdMult: 0.98,
-      dmgMult: 1.0,
-      cdMult: 1.05,
+      desc: 'Сбалансированные: умеренная скорость, обходят с фланга, берут оружие.',
+      spdMult: 0.90,
+      maxSpd: 5.55,
+      dmgMult: 0.66,
+      cdMult: 1.24,
+      projMult: 0.72,
       aimJitter: 0.12,
-      leadFactor: 0.52,
-      dodgeChance: 0.58,
-      dodgeCd: 1.45,
-      aimEvade: 0.35,
-      retreatHp: 0.3,
-      coverSkill: 0.5,
+      leadFactor: 0.54,
+      dodgeChance: 0.36,
+      dodgeCd: 1.75,
+      aimEvade: 0.18,
+      coverSkill: 0.35,
       flankSkill: 0.55,
-      peekSkill: 0.5,
+      peekSkill: 0.35,
       reactInterval: 0.22
     },
     hard: {
       id: 'hard',
       label: 'Ветеран',
       icon: '🟠',
-      desc: 'Умные: стреляют на упреждение, играют от стен, окружают игрока.',
-      spdMult: 1.08,
-      dmgMult: 1.18,
-      cdMult: 0.92,
-      aimJitter: 0.055,
+      desc: 'Агрессивные тактики: скорость на уровне игрока, упреждение и обход с флангов.',
+      spdMult: 1.20,
+      maxSpd: 6.85,
+      dmgMult: 0.80,
+      cdMult: 1.06,
+      projMult: 0.86,
+      aimJitter: 0.048,
       leadFactor: 0.85,
-      dodgeChance: 0.84,
-      dodgeCd: 1.05,
-      aimEvade: 0.68,
-      retreatHp: 0.38,
-      coverSkill: 0.82,
-      flankSkill: 0.85,
-      peekSkill: 0.82,
-      reactInterval: 0.12
+      dodgeChance: 0.62,
+      dodgeCd: 1.2,
+      aimEvade: 0.50,
+      coverSkill: 0.62,
+      flankSkill: 0.84,
+      peekSkill: 0.62,
+      reactInterval: 0.11
     },
     pro: {
       id: 'pro',
       label: 'Мастер',
       icon: '🔴',
-      desc: 'Максимум реакции: заходят в спину, уходят с прицела, играют как люди.',
-      spdMult: 1.16,
-      dmgMult: 1.32,
-      cdMult: 0.84,
-      aimJitter: 0.02,
-      leadFactor: 1.0,
-      dodgeChance: 0.96,
-      dodgeCd: 0.8,
-      aimEvade: 0.92,
-      retreatHp: 0.44,
-      coverSkill: 0.96,
+      desc: 'Высокая тактика и чуть выше скорость: перехват, фланги и точное упреждение без мгновенной смерти.',
+      spdMult: 1.34,
+      maxSpd: 7.45,
+      dmgMult: 0.86,
+      cdMult: 0.98,
+      projMult: 0.92,
+      aimJitter: 0.036,
+      leadFactor: 0.92,
+      dodgeChance: 0.72,
+      dodgeCd: 1.1,
+      aimEvade: 0.58,
+      coverSkill: 0.85,
       flankSkill: 1.0,
-      peekSkill: 0.95,
-      reactInterval: 0.06
+      peekSkill: 0.85,
+      reactInterval: 0.05
     }
   };
 
@@ -91,13 +95,7 @@
     return v < a ? a : (v > b ? b : v);
   }
 
-  function normAng(a) {
-    while (a > PI) a -= TAU;
-    while (a < -PI) a += TAU;
-    return a;
-  }
-
-  // Построение кратчайшего пути по сетке (BFS) с кэшированием по тикам
+  // Построение кратчайшего пути по сетке (BFS) с обходом углов
   function findGridPath(sx, sz, tx, tz, gridW, gridH, isBlockedCell, maxNodes) {
     const toJ = (x) => clamp(Math.floor(x / 2 + gridW / 2), 0, gridW - 1);
     const toI = (z) => clamp(Math.floor((gridH - z) / 2), 0, gridH - 1);
@@ -108,7 +106,6 @@
     if (si === ti && sj === tj) return null;
 
     if (isBlockedCell(ti, tj)) {
-      // Находим ближайшую свободную соседнюю клетку к цели
       let best = null, bd = 99;
       for (let di = -1; di <= 1; di++) {
         for (let dj = -1; dj <= 1; dj++) {
@@ -134,7 +131,7 @@
     visited[startKey] = 1;
     let head = 0;
     let found = false;
-    const limit = maxNodes || 420;
+    const limit = maxNodes || 540;
     const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]];
 
     while (head < queue.length && head < limit) {
@@ -148,7 +145,6 @@
         if (ni < 0 || nj < 0 || ni >= gridH || nj >= gridW) continue;
         const nk = ni * gridW + nj;
         if (visited[nk] || isBlockedCell(ni, nj)) continue;
-        // Для диагонали проверяем оба ортогональных угла, чтобы не застревать в стенах
         if (di !== 0 && dj !== 0 && (isBlockedCell(ci + di, cj) || isBlockedCell(ci, cj + dj))) continue;
         visited[nk] = 1;
         parent[nk] = cur;
@@ -169,25 +165,24 @@
     return path;
   }
 
-  // Поиск безопасной точки укрытия за стеной относительно игрока
-  function findBestCoverPoint(b, player, gridW, gridH, hitsSolid, hasLosBetween) {
+  // Поиск ближайшего укрытия для перебежки стрелка между выстрелами (без ухода далеко от боя)
+  function findPeekCoverPoint(b, player, hitsSolid, hasLosBetween) {
     const baseAng = Math.atan2(b.x - player.x, b.z - player.z);
     let bestPt = null;
     let bestScore = -1e9;
-    const radii = [2.6, 4.4, 6.4];
+    const radii = [1.8, 3.0];
     for (let ri = 0; ri < radii.length; ri++) {
       const r = radii[ri];
-      for (let ai = 0; ai < 10; ai++) {
-        const a = baseAng + (ai / 10) * TAU;
+      for (let ai = 0; ai < 8; ai++) {
+        const a = baseAng + ((ai / 8) - 0.5) * PI;
         const cx = b.x + Math.sin(a) * r;
         const cz = b.z + Math.cos(a) * r;
         if (hitsSolid(cx, cz, 0.58)) continue;
-        const blockedFromPlayer = !hasLosBetween(cx, cz, player.x, player.z);
-        if (!blockedFromPlayer) continue;
+        if (hasLosBetween(cx, cz, player.x, player.z)) continue;
         const distPlayer = Math.hypot(cx - player.x, cz - player.z);
+        if (distPlayer < 5.0 || distPlayer > 14.0) continue;
         const distBot = Math.hypot(cx - b.x, cz - b.z);
-        // Предпочитаем близкое укрытие, которое при этом не загоняет вплотную к игроку
-        const score = (distPlayer > 4.5 ? 6 : distPlayer) - distBot * 0.85;
+        const score = 4.5 - distBot;
         if (score > bestScore) {
           bestScore = score;
           bestPt = [cx, cz];
@@ -210,22 +205,20 @@
     const dz = ctx.dz;
     const los = ctx.los;
 
-    // Инициализация расширенной памяти бота
     if (!b.aiInit) {
       b.aiInit = true;
       b.aiState = 'engage';
       b.aiReactT = Math.random() * diff.reactInterval;
-      b.aiPathT = Math.random() * 0.3;
+      b.aiPathT = Math.random() * 0.25;
       b.aiPath = null;
       b.aiPathIdx = 0;
       b.aiCoverPt = null;
       b.aiCoverT = 0;
-      b.aiPeekT = 0;
       b.aiFeintDir = Math.random() < 0.5 ? 1 : -1;
-      b.aiFeintT = 0.6 + Math.random() * 1.1;
+      b.aiFeintT = 0.45 + Math.random() * 0.85;
       b.aiAimErr = (Math.random() - 0.5) * 2 * diff.aimJitter;
-      b.aiNoiseT = 0.3 + Math.random() * 0.6;
-      b.aiRole = Math.random() < 0.45 ? 'flanker' : 'pressure';
+      b.aiNoiseT = 0.2 + Math.random() * 0.35;
+      b.aiRole = Math.random() < 0.5 ? 'flanker' : 'pressure';
     }
 
     b.aiReactT -= dt;
@@ -233,42 +226,42 @@
     b.aiFeintT -= dt;
     b.aiNoiseT -= dt;
     if (b.aiCoverT > 0) b.aiCoverT -= dt;
-    if (b.aiPeekT > 0) b.aiPeekT -= dt;
 
     if (b.aiFeintT <= 0) {
       b.aiFeintDir *= -1;
-      b.aiFeintT = 0.55 + Math.random() * 0.95;
+      b.aiFeintT = 0.42 + Math.random() * 0.75;
     }
     if (b.aiNoiseT <= 0) {
       b.aiAimErr = (Math.random() - 0.5) * 2 * diff.aimJitter;
-      b.aiNoiseT = 0.28 + Math.random() * 0.45;
+      b.aiNoiseT = 0.2 + Math.random() * 0.3;
     }
 
-    // 1. Предсказание цели (упреждение по скорости игрока)
+    // 1. Предсказание цели и перехват вектора движения игрока
     const pvx = ctx.playerVx || 0;
     const pvz = ctx.playerVz || 0;
-    const projSpeed = (wObj && wObj.speed) ? Math.min(22, wObj.speed * 0.7) : 14;
-    const leadT = isRanged ? clamp((d / projSpeed) * diff.leadFactor, 0, 0.55) : clamp((d / 8.0) * 0.32 * diff.leadFactor, 0, 0.25);
+    const projSpeed = (wObj && wObj.speed) ? Math.min(25, wObj.speed * diff.projMult) : 16;
+    const leadT = isRanged
+      ? clamp((d / projSpeed) * diff.leadFactor, 0, 0.95)
+      : clamp((d / 8.5) * 0.48 * diff.leadFactor, 0, 0.45);
     const predX = player.x + pvx * leadT;
     const predZ = player.z + pvz * leadT;
 
-    // Угол выстрела с человеческой погрешностью
     const rawAimAng = Math.atan2(predX - b.x, predZ - b.z) + b.aiAimErr;
     const aimX = b.x + Math.sin(rawAimAng) * Math.max(2, d);
     const aimZ = b.z + Math.cos(rawAimAng) * Math.max(2, d);
 
-    // 2. Реакция на прицел игрока (живой игрок не стоит на месте, когда на него смотрят!)
+    // 2. Уход с линии прицела игрока (диагональный рывок вперёд/вбок)
     let underPlayerAim = false;
-    if (los && d < 14 && diff.aimEvade > 0.1) {
+    if (los && d < 14 && diff.aimEvade > 0.08) {
       const pFwdX = Math.sin(player.heading || 0);
       const pFwdZ = Math.cos(player.heading || 0);
       const toBotX = (b.x - player.x) / Math.max(0.1, d);
       const toBotZ = (b.z - player.z) / Math.max(0.1, d);
       const aimDot = pFwdX * toBotX + pFwdZ * toBotZ;
-      if (aimDot > 0.935 && Math.random() < diff.aimEvade * dt * 5) {
+      if (aimDot > 0.935) {
         underPlayerAim = true;
-        if (b.dodgeCd <= 0 && b.wind <= 0) {
-          b.dodgeT = 0.2 + 0.08 * diff.flankSkill;
+        if (b.dodgeCd <= 0 && b.wind <= 0 && Math.random() < diff.aimEvade * dt * 8.5) {
+          b.dodgeT = 0.17 + 0.05 * diff.flankSkill;
           b.dodgeCd = diff.dodgeCd;
           const cross = pFwdX * toBotZ - pFwdZ * toBotX;
           b.dodgeDir = cross >= 0 ? 1 : -1;
@@ -276,120 +269,113 @@
       }
     }
 
-    // 3. Оценка числа союзников, уже идущих в лоб, для командного окружения
+    // 3. Командный учёт союзников для флангового окружения
     let frontAllies = 0;
     const bots = ctx.bots || [];
     for (let i = 0; i < bots.length; i++) {
       const o = bots[i];
       if (o === b || o.dead || o.boss) continue;
       const od = Math.hypot(player.x - o.x, player.z - o.z);
-      if (od < d + 1.5 && od < 9.5) frontAllies++;
+      if (od < d + 1.0 && od < 8.5) frontAllies++;
     }
-    const shouldFlank = (b.aiRole === 'flanker' || frontAllies >= 1) && d > 2.6 && d < 15 && diff.flankSkill > 0.25;
 
-    // 4. Принятие тактического решения (Finite State + Utility)
-    const hpFrac = b.hp / Math.max(1, b.max);
-    const lowHp = hpFrac < diff.retreatHp;
-    const inMeleeDanger = isRanged && d < 4.5 && los;
-    let moveTx = los ? player.x : (b.lastPx ?? player.x);
-    let moveTz = los ? player.z : (b.lastPz ?? player.z);
+    let moveTx = los ? predX : (b.lastPx ?? player.x);
+    let moveTz = los ? predZ : (b.lastPz ?? player.z);
     let spdMult = diff.spdMult;
-    let holdFire = false;
+    const holdFire = false;
     let stateName = 'engage';
 
-    // Приоритет A: Отступление в укрытие при низком HP или в момент перезарядки/отката
-    const wantCoverForReload = isRanged && b.atkCd > 0.28 && los && d < 12 && diff.peekSkill > 0.4;
-    if ((lowHp || wantCoverForReload) && diff.coverSkill > 0.2 && d < 15) {
-      if (!b.aiCoverPt || b.aiCoverT <= 0 || !ctx.hasLosBetween(b.aiCoverPt[0], b.aiCoverPt[1], player.x, player.z) === false) {
-        const pt = findBestCoverPoint(b, player, ctx.gridW, ctx.gridH, ctx.hitsSolid, ctx.hasLosBetween);
-        if (pt) {
-          b.aiCoverPt = pt;
-          b.aiCoverT = lowHp ? 1.6 : 0.75;
-        }
-      }
-      if (b.aiCoverPt) {
-        stateName = lowHp ? 'retreat_cover' : 'peek_cover';
-        moveTx = b.aiCoverPt[0];
-        moveTz = b.aiCoverPt[1];
-        spdMult *= lowHp ? 1.14 : 1.05;
-        if (lowHp && Math.hypot(moveTx - b.x, moveTz - b.z) > 1.2) holdFire = true;
-      } else if (lowHp && los) {
-        stateName = 'kite_back';
-        const awayX = -dx / d, awayZ = -dz / d;
-        const sideX = -awayZ * b.aiFeintDir, sideZ = awayX * b.aiFeintDir;
-        moveTx = b.x + (awayX * 4.5 + sideX * 2.4);
-        moveTz = b.z + (awayZ * 4.5 + sideZ * 2.4);
-        spdMult *= 1.12;
-      }
-    }
-    // Приоритет B: Дальний бой (кайтинг и джигл-пикинг как у живого стрелка)
-    else if (isRanged && los) {
-      const idealMin = Math.min(5.8, (wObj.range || 10) * 0.45);
-      const idealMax = Math.min(11.5, (wObj.range || 10) * 0.85);
-      const perpX = (-dz / d) * b.aiFeintDir;
-      const perpZ = (dx / d) * b.aiFeintDir;
-      if (inMeleeDanger || d < idealMin) {
-        stateName = 'kite_away';
-        moveTx = b.x - (dx / d) * 3.8 + perpX * 2.4;
-        moveTz = b.z - (dz / d) * 3.8 + perpZ * 2.4;
-        spdMult *= 1.08;
-      } else if (d > idealMax) {
-        stateName = 'close_range';
-        moveTx = predX + perpX * 1.8;
-        moveTz = predZ + perpZ * 1.8;
-      } else {
-        stateName = underPlayerAim ? 'evade_strafe' : 'strafe_duel';
-        moveTx = b.x + perpX * 3.4;
-        moveTz = b.z + perpZ * 3.4;
-        spdMult *= 1.04;
-      }
-    }
-    // Приоритет C: Ближний бой с фланговым обходом и дистанционированием (spacing)
-    else if (los) {
-      const reach = wObj ? wObj.range * 0.92 : 2.1;
-      if (b.atkCd > 0.25 && d < reach + 1.2 && diff.flankSkill > 0.35) {
-        // Откат оружия — не прилипаем тупо, а делаем короткий отшаг/сайдстеп
-        stateName = 'melee_spacing';
+    const reach = wObj ? Math.max(2.35, wObj.range * 0.96) : 2.35;
+
+    if (los) {
+      if (isRanged) {
+        // Дальний бой: оптимальная огневая дистанция, плотный стрейф-дуэль и короткий пик при долгом откате
+        const idealMin = Math.min(4.2, (wObj.range || 10) * 0.34);
+        const idealMax = Math.min(11.5, (wObj.range || 10) * 0.85);
         const perpX = (-dz / d) * b.aiFeintDir;
         const perpZ = (dx / d) * b.aiFeintDir;
-        moveTx = b.x - (dx / d) * 1.6 + perpX * 2.5;
-        moveTz = b.z - (dz / d) * 1.6 + perpZ * 2.5;
-      } else if (shouldFlank) {
-        stateName = 'flank_pincer';
-        const sideSign = ((b.hx + b.hz) >= 0 ? 1 : -1) * (frontAllies % 2 === 0 ? 1 : -1);
-        const flankAng = Math.atan2(dx, dz) + sideSign * (0.85 + 0.35 * diff.flankSkill);
-        const radius = clamp(d * 0.55, 1.8, 4.2);
-        const fx = player.x - Math.sin(flankAng) * radius;
-        const fz = player.z - Math.cos(flankAng) * radius;
-        if (!ctx.hitsSolid(fx, fz, 0.55)) {
-          moveTx = fx;
-          moveTz = fz;
-        } else {
-          const perpX = (-dz / d) * sideSign;
-          const perpZ = (dx / d) * sideSign;
-          moveTx = predX + perpX * 2.2;
-          moveTz = predZ + perpZ * 2.2;
+
+        const canQuickPeek = b.atkCd > 0.42 && d > 5.5 && d < 12.5 && diff.peekSkill > 0.6;
+        if (canQuickPeek) {
+          if (!b.aiCoverPt || b.aiCoverT <= 0) {
+            const pt = findPeekCoverPoint(b, player, ctx.hitsSolid, ctx.hasLosBetween);
+            if (pt) {
+              b.aiCoverPt = pt;
+              b.aiCoverT = 0.34;
+            }
+          }
+          if (b.aiCoverPt && b.aiCoverT > 0) {
+            stateName = 'peek_cover';
+            moveTx = b.aiCoverPt[0];
+            moveTz = b.aiCoverPt[1];
+            spdMult *= 1.08;
+            b.aiState = stateName;
+            return {
+              tx: moveTx, tz: moveTz, aimX, aimZ, spdMult,
+              dmgMult: diff.dmgMult, cdMult: diff.cdMult, projMult: diff.projMult,
+              dodgeChance: diff.dodgeChance, dodgeCd: diff.dodgeCd,
+              holdFire: false, stateName, forceMove: true
+            };
+          }
         }
-        spdMult *= 1.08;
+
+        if (d < idealMin) {
+          // Стрелок смещается по диагонали, не теряя огневой контакт
+          stateName = 'kite_strafe';
+          moveTx = b.x - (dx / d) * 1.8 + perpX * 3.6;
+          moveTz = b.z - (dz / d) * 1.8 + perpZ * 3.6;
+          spdMult *= 1.08;
+        } else if (d > idealMax) {
+          stateName = 'close_range';
+          moveTx = predX + perpX * 1.4;
+          moveTz = predZ + perpZ * 1.4;
+          spdMult *= 1.08;
+        } else {
+          stateName = underPlayerAim ? 'evade_strafe' : 'strafe_duel';
+          moveTx = b.x + perpX * 3.6 + (dx / d) * 0.8;
+          moveTz = b.z + perpZ * 3.6 + (dz / d) * 0.8;
+          spdMult *= 1.06;
+        }
       } else {
-        stateName = 'melee_feint';
-        const perpX = (-dz / d) * b.aiFeintDir * (d > 2.2 ? 1.5 : 0.6);
-        const perpZ = (dx / d) * b.aiFeintDir * (d > 2.2 ? 1.5 : 0.6);
-        moveTx = predX + perpX;
-        moveTz = predZ + perpZ;
-        if (d < 4.5 && diff.id === 'pro') spdMult *= 1.08;
+        // Ближний бой: жёсткий перехват цели, режущий фланговый заход на средней дистанции и плотный навал вблизи
+        const perpX = (-dz / d) * b.aiFeintDir;
+        const perpZ = (dx / d) * b.aiFeintDir;
+        if (d <= reach + 1.4) {
+          // В зоне атаки или полушаге от неё: жёстко режем на игрока, чтобы не дать разорвать дистанцию!
+          stateName = 'melee_press';
+          const sideAmt = b.atkCd > 0.18 ? 0.75 : 0.15;
+          moveTx = predX + perpX * sideAmt;
+          moveTz = predZ + perpZ * sideAmt;
+          spdMult *= 1.15;
+        } else if ((b.aiRole === 'flanker' || frontAllies >= 1) && d > 4.2 && d < 14 && diff.flankSkill > 0.4) {
+          // На подходе сближаемся по дуге (боковое смещение max 1.1м), не кружимся зря вдали
+          stateName = 'flank_pincer';
+          const sideSign = ((b.hx + b.hz) >= 0 ? 1 : -1) * (frontAllies % 2 === 0 ? 1 : -1);
+          const pSideX = (-dz / d) * sideSign;
+          const pSideZ = (dx / d) * sideSign;
+          const lat = clamp(d * 0.16, 0.7, 1.35) * diff.flankSkill;
+          moveTx = predX + pSideX * lat;
+          moveTz = predZ + pSideZ * lat;
+          spdMult *= 1.14;
+        } else {
+          // Прямой навал на точку перехвата игрока
+          stateName = 'melee_rush';
+          const zig = underPlayerAim ? 0.95 : 0.25;
+          moveTx = predX + perpX * zig;
+          moveTz = predZ + perpZ * zig;
+          spdMult *= 1.14;
+        }
       }
-    }
-    // Приоритет D: Игрок скрылся за стеной — идём по кратчайшему BFS-пути к последней точке
-    else {
+    } else {
+      // Поиск кратчайшего пути BFS до цели за стенами
       stateName = 'hunt_path';
       if (b.aiPathT <= 0 || !b.aiPath || !b.aiPath.length) {
-        b.aiPathT = 0.32 + Math.random() * 0.18;
-        b.aiPath = findGridPath(b.x, b.z, moveTx, moveTz, ctx.gridW, ctx.gridH, ctx.isBlockedCell, 420);
+        b.aiPathT = 0.24 + Math.random() * 0.12;
+        b.aiPath = findGridPath(b.x, b.z, moveTx, moveTz, ctx.gridW, ctx.gridH, ctx.isBlockedCell, 540);
         b.aiPathIdx = 0;
       }
       if (b.aiPath && b.aiPath.length) {
-        while (b.aiPathIdx < b.aiPath.length - 1 && Math.hypot(b.aiPath[b.aiPathIdx][0] - b.x, b.aiPath[b.aiPathIdx][1] - b.z) < 1.15) {
+        while (b.aiPathIdx < b.aiPath.length - 1 && Math.hypot(b.aiPath[b.aiPathIdx][0] - b.x, b.aiPath[b.aiPathIdx][1] - b.z) < 1.2) {
           b.aiPathIdx++;
         }
         const wp = b.aiPath[b.aiPathIdx];
@@ -398,7 +384,7 @@
           moveTz = wp[1];
         }
       }
-      spdMult *= 1.04;
+      spdMult *= 1.12;
     }
 
     b.aiState = stateName;
@@ -410,6 +396,7 @@
       spdMult,
       dmgMult: diff.dmgMult,
       cdMult: diff.cdMult,
+      projMult: diff.projMult,
       dodgeChance: diff.dodgeChance,
       dodgeCd: diff.dodgeCd,
       holdFire,

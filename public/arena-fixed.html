@@ -676,8 +676,8 @@
     bgGrad = null;
   }
 
-  // ================= ЗВУК (МНОГОСЛОЙНЫЙ СИНТЕЗ + КОМПРЕССОР) =================
-  let audio = null, masterComp = null, noiseBuf = null;
+  // ================= ЗВУК (МНОГОСЛОЙНЫЙ СИНТЕЗ + ФИЛЬТРАЦИЯ + КОМПРЕССОР) =================
+  let audio = null, masterComp = null, masterWarm = null, masterGain = null, noiseBuf = null, stepFlip = 0;
   let lockTried = false;
   let inputKind = (window.matchMedia && matchMedia('(pointer: coarse)').matches) ? 'touch' : 'desktop';
   const ctrlKind = () => (save.ctrl === 'touch' || save.ctrl === 'desktop') ? save.ctrl : inputKind;
@@ -692,28 +692,93 @@
     if (!audio) {
       try {
         audio = new (window.AudioContext || window.webkitAudioContext)();
+        const t = audio.currentTime;
+        if (audio.createGain) {
+          masterGain = audio.createGain();
+          masterGain.gain.setValueAtTime(0.92, t);
+          masterGain.connect(audio.destination);
+        }
+        const destNode = masterGain || audio.destination;
+        if (audio.createBiquadFilter) {
+          masterWarm = audio.createBiquadFilter();
+          masterWarm.type = 'lowpass';
+          masterWarm.frequency.setValueAtTime(9800, t);
+          masterWarm.Q.setValueAtTime(0.6, t);
+          masterWarm.connect(destNode);
+        }
+        const warmOrDest = masterWarm || destNode;
         if (audio.createDynamicsCompressor) {
           masterComp = audio.createDynamicsCompressor();
-          masterComp.threshold.setValueAtTime(-14, audio.currentTime);
-          masterComp.ratio.setValueAtTime(6, audio.currentTime);
-          masterComp.connect(audio.destination);
+          masterComp.threshold.setValueAtTime(-15, t);
+          masterComp.knee.setValueAtTime(14, t);
+          masterComp.ratio.setValueAtTime(4.5, t);
+          masterComp.attack.setValueAtTime(0.004, t);
+          masterComp.release.setValueAtTime(0.14, t);
+          masterComp.connect(warmOrDest);
         }
       } catch (e) {}
     }
     if (audio && audio.state === 'suspended') audio.resume().catch(() => {});
   }
-  const audioOut = () => masterComp || (audio && audio.destination);
+  const audioOut = () => masterComp || masterWarm || masterGain || (audio && audio.destination);
   function ensureNoiseBuf() {
     if (!audio || noiseBuf) return noiseBuf;
     try {
-      const len = Math.floor(audio.sampleRate * 0.6);
+      const len = Math.floor(audio.sampleRate * 1.0);
       noiseBuf = audio.createBuffer(1, len, audio.sampleRate);
       const ch = noiseBuf.getChannelData(0);
-      for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
+      let b0 = 0, b1 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.85 * b0 + 0.15 * w;
+        b1 = 0.45 * b1 + 0.55 * w;
+        ch[i] = w * 0.65 + (b1 - b0) * 0.35;
+      }
     } catch (e) {}
     return noiseBuf;
   }
-  function noiseBurst(d = 0.12, freq = 1200, q = 1.2, v = 0.08, type = 'bandpass', delay = 0) {
+  function connectOut(node, pan = 0) {
+    const out = audioOut();
+    if (!out) return;
+    if (pan && audio && audio.createStereoPanner) {
+      const sp = audio.createStereoPanner();
+      sp.pan.setValueAtTime(clamp(pan, -0.8, 0.8), audio.currentTime);
+      node.connect(sp);
+      sp.connect(out);
+    } else {
+      node.connect(out);
+    }
+  }
+  function tone({ freq = 440, freqEnd = null, dur = 0.12, type = 'sine', vol = 0.08, attack = 0.004, delay = 0, detune = 0, lpf = 0, lpfEnd = 0, pan = 0 } = {}) {
+    if (!save.sound || !audio) return;
+    try {
+      const t = audio.currentTime + delay;
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(Math.max(24, freq), t);
+      if (detune && o.detune) o.detune.setValueAtTime(detune, t);
+      if (freqEnd && freqEnd !== freq) {
+        o.frequency.exponentialRampToValueAtTime(Math.max(24, freqEnd), t + Math.max(0.01, dur));
+      }
+      const pk = Math.max(0.001, vol);
+      const atk = Math.min(dur * 0.45, Math.max(0.002, attack));
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(pk, t + atk);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(atk + 0.008, dur));
+      if (lpf > 0 && audio.createBiquadFilter) {
+        const f = audio.createBiquadFilter();
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(lpf, t);
+        if (lpfEnd > 0) f.frequency.exponentialRampToValueAtTime(Math.max(60, lpfEnd), t + dur);
+        o.connect(f); f.connect(g);
+      } else {
+        o.connect(g);
+      }
+      connectOut(g, pan);
+      o.start(t); o.stop(t + dur + 0.025);
+    } catch (e) {}
+  }
+  function noise({ dur = 0.12, freq = 1200, freqEnd = 0, q = 1.2, vol = 0.08, type = 'bandpass', delay = 0, attack = 0.003, pan = 0 } = {}) {
     if (!save.sound || !audio) return;
     try {
       const buf = ensureNoiseBuf();
@@ -723,92 +788,173 @@
       src.buffer = buf;
       const flt = audio.createBiquadFilter();
       flt.type = type;
-      flt.frequency.setValueAtTime(freq, t);
+      flt.frequency.setValueAtTime(Math.max(40, freq), t);
+      if (freqEnd > 0 && freqEnd !== freq) {
+        flt.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), t + Math.max(0.01, dur));
+      }
       flt.Q.setValueAtTime(q, t);
       const g = audio.createGain();
-      g.gain.setValueAtTime(Math.max(0.001, v), t);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + d);
-      src.connect(flt); flt.connect(g); g.connect(audioOut());
-      src.start(t); src.stop(t + d + 0.02);
+      const pk = Math.max(0.001, vol);
+      const atk = Math.min(dur * 0.4, Math.max(0.002, attack));
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(pk, t + atk);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(atk + 0.008, dur));
+      src.connect(flt); flt.connect(g); connectOut(g, pan);
+      const off = Math.random() * 0.35;
+      src.start(t, off, Math.min(0.62, dur + 0.03));
     } catch (e) {}
+  }
+  function noiseBurst(d = 0.12, freq = 1200, q = 1.2, v = 0.08, type = 'bandpass', delay = 0) {
+    noise({ dur: d, freq, q, vol: v, type, delay });
   }
   function beep(f, d = 0.1, type = 'sine', v = 0.07, slide = 0, delay = 0) {
-    if (!save.sound || !audio) return;
-    try {
-      const t = audio.currentTime + delay;
-      const o = audio.createOscillator(), g = audio.createGain();
-      o.type = type; o.frequency.setValueAtTime(f, t);
-      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
-      g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
-      o.connect(g); g.connect(audioOut()); o.start(t); o.stop(t + d + 0.01);
-    } catch (e) {}
+    tone({ freq: f, freqEnd: slide ? Math.max(28, f + slide) : null, dur: d, type, vol: v, delay });
+  }
+  function chord(freqs, dur = 0.22, vol = 0.045, type = 'triangle', stagger = 0.045) {
+    freqs.forEach((f, idx) => tone({ freq: f, dur, type, vol, attack: 0.006, delay: idx * stagger }));
   }
   const sfx = {
-    click:   () => { beep(640, 0.045, 'triangle', 0.055, 90); },
-    swing:   (key) => {
+    click: () => {
+      tone({ freq: 820, freqEnd: 1120, dur: 0.045, type: 'triangle', vol: 0.048, attack: 0.002 });
+      tone({ freq: 1640, dur: 0.03, type: 'sine', vol: 0.022, attack: 0.002 });
+    },
+    slot: () => {
+      tone({ freq: 540, freqEnd: 740, dur: 0.055, type: 'triangle', vol: 0.05, attack: 0.002 });
+      noise({ dur: 0.035, freq: 2400, freqEnd: 1200, q: 1.8, vol: 0.035, type: 'bandpass' });
+    },
+    swing: (key) => {
       if (key === 'hammer' || key === 'axe' || key === 'bat') {
-        beep(175, 0.16, 'sawtooth', 0.055, -105);
-        noiseBurst(0.14, 520, 1.4, 0.09, 'bandpass');
+        tone({ freq: 175, freqEnd: 62, dur: 0.18, type: 'sine', vol: 0.085, attack: 0.008 });
+        tone({ freq: 240, freqEnd: 95, dur: 0.14, type: 'triangle', vol: 0.05, lpf: 750 });
+        noise({ dur: 0.16, freq: 850, freqEnd: 260, q: 1.4, vol: 0.095, type: 'bandpass', attack: 0.015 });
       } else if (key === 'knife' || key === 'sword' || key === 'spear' || key === 'pick') {
-        beep(420, 0.09, 'triangle', 0.05, -240);
-        noiseBurst(0.08, 2200, 2.2, 0.07, 'highpass');
+        tone({ freq: 720, freqEnd: 240, dur: 0.095, type: 'triangle', vol: 0.045, lpf: 2600 });
+        noise({ dur: 0.09, freq: 3800, freqEnd: 1500, q: 1.7, vol: 0.075, type: 'bandpass', attack: 0.004 });
       } else {
-        beep(260, 0.1, 'triangle', 0.05, -130);
-        noiseBurst(0.08, 950, 1.4, 0.055, 'bandpass');
+        tone({ freq: 280, freqEnd: 115, dur: 0.10, type: 'sine', vol: 0.06 });
+        noise({ dur: 0.085, freq: 1300, freqEnd: 520, q: 1.3, vol: 0.06, type: 'bandpass' });
       }
     },
-    shot:    (key) => {
+    shot: (key) => {
       if (key === 'bow') {
-        beep(360, 0.08, 'triangle', 0.06, -160);
-        noiseBurst(0.06, 2600, 2.5, 0.045, 'highpass');
+        tone({ freq: 290, freqEnd: 155, dur: 0.11, type: 'triangle', vol: 0.07, attack: 0.002, lpf: 1900 });
+        tone({ freq: 580, freqEnd: 380, dur: 0.07, type: 'sine', vol: 0.03, delay: 0.006 });
+        noise({ dur: 0.085, freq: 3200, freqEnd: 1600, q: 2.6, vol: 0.055, type: 'bandpass' });
       } else if (key === 'staff') {
-        beep(520, 0.16, 'sine', 0.065, 380);
-        beep(780, 0.14, 'triangle', 0.035, 220, 0.02);
+        tone({ freq: 620, freqEnd: 1240, dur: 0.16, type: 'sine', vol: 0.065, attack: 0.008 });
+        tone({ freq: 930, freqEnd: 1480, dur: 0.14, type: 'triangle', vol: 0.038, delay: 0.018, pan: 0.25 });
+        noise({ dur: 0.12, freq: 3800, freqEnd: 6200, q: 2.2, vol: 0.035, type: 'bandpass', attack: 0.01 });
       } else if (key === 'boom' || key === 'disc') {
-        beep(440, 0.12, 'sine', 0.05, -120);
-        noiseBurst(0.11, 1400, 3.0, 0.06, 'bandpass');
+        tone({ freq: 480, freqEnd: 280, dur: 0.12, type: 'triangle', vol: 0.055, lpf: 2100 });
+        noise({ dur: 0.13, freq: 1800, freqEnd: 1100, q: 3.4, vol: 0.065, type: 'bandpass' });
       } else if (key === 'dyn') {
-        beep(240, 0.12, 'triangle', 0.06, 90);
-        noiseBurst(0.16, 3400, 1.8, 0.045, 'highpass');
+        tone({ freq: 240, freqEnd: 330, dur: 0.10, type: 'triangle', vol: 0.055 });
+        noise({ dur: 0.18, freq: 3600, freqEnd: 4600, q: 2.0, vol: 0.045, type: 'highpass' });
       } else {
-        beep(170, 0.09, 'sawtooth', 0.09, -120);
-        noiseBurst(0.1, 1650, 0.9, 0.12, 'bandpass');
+        tone({ freq: 165, freqEnd: 44, dur: 0.095, type: 'sine', vol: 0.12, attack: 0.002 });
+        tone({ freq: 240, freqEnd: 78, dur: 0.07, type: 'sawtooth', vol: 0.05, lpf: 1600, lpfEnd: 320 });
+        noise({ dur: 0.095, freq: 2600, freqEnd: 620, q: 0.9, vol: 0.125, type: 'bandpass', attack: 0.002 });
       }
     },
-    empty:   () => beep(170, 0.06, 'square', 0.045, -35),
-    hit:     (heavy = false, crit = false) => {
-      beep(heavy ? 185 : 270, heavy ? 0.13 : 0.085, 'triangle', heavy ? 0.11 : 0.085, -135);
-      noiseBurst(heavy ? 0.09 : 0.055, heavy ? 900 : 1500, 1.1, heavy ? 0.09 : 0.06, 'lowpass');
-      if (crit) { beep(880, 0.09, 'sine', 0.065, 280, 0.015); beep(1320, 0.11, 'triangle', 0.05, 160, 0.04); }
+    empty: () => {
+      tone({ freq: 310, freqEnd: 190, dur: 0.05, type: 'triangle', vol: 0.045, attack: 0.002 });
+      noise({ dur: 0.03, freq: 1900, q: 2.5, vol: 0.035, type: 'bandpass' });
     },
-    kill:    () => {
-      beep(460, 0.075, 'triangle', 0.065, 140);
-      beep(690, 0.13, 'sine', 0.07, 190, 0.055);
-      noiseBurst(0.08, 1200, 1.2, 0.06, 'bandpass', 0.02);
+    block: () => {
+      tone({ freq: 540, freqEnd: 480, dur: 0.13, type: 'triangle', vol: 0.075, attack: 0.002 });
+      tone({ freq: 810, freqEnd: 740, dur: 0.11, type: 'sine', vol: 0.055, delay: 0.005 });
+      noise({ dur: 0.06, freq: 2900, freqEnd: 1400, q: 2.2, vol: 0.055, type: 'bandpass' });
+    },
+    hit: (heavy = false, crit = false) => {
+      tone({ freq: heavy ? 165 : 230, freqEnd: 48, dur: heavy ? 0.14 : 0.095, type: 'sine', vol: heavy ? 0.12 : 0.095, attack: 0.002 });
+      tone({ freq: heavy ? 220 : 310, freqEnd: 95, dur: 0.08, type: 'triangle', vol: 0.055, lpf: 1100 });
+      noise({ dur: heavy ? 0.095 : 0.06, freq: heavy ? 1100 : 1700, freqEnd: 280, q: 1.0, vol: heavy ? 0.09 : 0.065, type: 'lowpass' });
+      if (crit) {
+        tone({ freq: 987, freqEnd: 1180, dur: 0.10, type: 'sine', vol: 0.065, delay: 0.01, pan: -0.2 });
+        tone({ freq: 1480, freqEnd: 1760, dur: 0.13, type: 'triangle', vol: 0.05, delay: 0.035, pan: 0.2 });
+      }
+    },
+    kill: () => {
+      tone({ freq: 523.25, dur: 0.08, type: 'triangle', vol: 0.068, attack: 0.004 });
+      tone({ freq: 783.99, freqEnd: 880, dur: 0.15, type: 'sine', vol: 0.072, delay: 0.05 });
+      noise({ dur: 0.075, freq: 1800, freqEnd: 900, q: 1.4, vol: 0.045, type: 'bandpass', delay: 0.015 });
+    },
+    streak: (cnt = 2) => {
+      const root = cnt >= 5 ? 659.25 : cnt >= 4 ? 587.33 : cnt >= 3 ? 523.25 : 440;
+      chord([root, root * 1.25, root * 1.5, root * 2], 0.18, 0.046, 'triangle', 0.042);
     },
     explode: () => {
-      beep(115, 0.34, 'sawtooth', 0.14, -85);
-      noiseBurst(0.32, 420, 0.7, 0.18, 'lowpass');
-      noiseBurst(0.18, 1400, 0.9, 0.09, 'bandpass', 0.02);
+      tone({ freq: 115, freqEnd: 26, dur: 0.42, type: 'sine', vol: 0.17, attack: 0.003 });
+      tone({ freq: 145, freqEnd: 38, dur: 0.30, type: 'sawtooth', vol: 0.075, lpf: 480, lpfEnd: 90 });
+      noise({ dur: 0.38, freq: 520, freqEnd: 95, q: 0.75, vol: 0.18, type: 'lowpass', attack: 0.004 });
+      noise({ dur: 0.22, freq: 2200, freqEnd: 460, q: 1.0, vol: 0.10, type: 'bandpass', delay: 0.015 });
     },
-    dash:    () => {
-      noiseBurst(0.16, 1500, 1.6, 0.11, 'bandpass');
-      beep(340, 0.12, 'sine', 0.05, 240);
+    dash: () => {
+      tone({ freq: 290, freqEnd: 620, dur: 0.13, type: 'sine', vol: 0.055, attack: 0.005 });
+      noise({ dur: 0.17, freq: 800, freqEnd: 2600, q: 1.5, vol: 0.10, type: 'bandpass', attack: 0.01 });
+      noise({ dur: 0.12, freq: 2200, freqEnd: 700, q: 1.4, vol: 0.06, type: 'bandpass', delay: 0.05 });
     },
-    step:    () => {
-      noiseBurst(0.04, 340 + Math.random() * 110, 1.5, 0.032, 'lowpass');
+    step: () => {
+      stepFlip ^= 1;
+      const pan = stepFlip ? -0.14 : 0.14;
+      const f = (stepFlip ? 115 : 128) + Math.random() * 14;
+      tone({ freq: f, freqEnd: 58, dur: 0.045, type: 'sine', vol: 0.026, attack: 0.003, pan });
+      noise({ dur: 0.036, freq: 420 + Math.random() * 120, freqEnd: 220, q: 1.2, vol: 0.024, type: 'lowpass', pan });
     },
     special: () => {
-      beep(420, 0.14, 'triangle', 0.07, 360);
-      beep(640, 0.18, 'sine', 0.06, 480, 0.05);
-      noiseBurst(0.15, 1900, 1.8, 0.06, 'bandpass');
+      chord([392, 587.33, 783.99], 0.24, 0.052, 'triangle', 0.032);
+      tone({ freq: 260, freqEnd: 780, dur: 0.22, type: 'sine', vol: 0.065, attack: 0.01 });
+      noise({ dur: 0.19, freq: 1400, freqEnd: 3600, q: 1.8, vol: 0.055, type: 'bandpass' });
     },
-    coin:    () => { beep(1046, 0.065, 'sine', 0.055); beep(1396, 0.13, 'triangle', 0.055, 0, 0.06); },
-    pick:    () => { beep(480, 0.075, 'sine', 0.075); beep(720, 0.08, 'sine', 0.075, 0, 0.06); beep(1080, 0.13, 'triangle', 0.075, 0, 0.12); },
-    chest:   () => { beep(155, 0.17, 'sawtooth', 0.08, -75); noiseBurst(0.14, 700, 1.1, 0.09, 'lowpass'); beep(540, 0.11, 'triangle', 0.065, 140, 0.08); },
-    hurt:    () => { beep(195, 0.22, 'sawtooth', 0.11, -125); noiseBurst(0.12, 650, 1.0, 0.09, 'lowpass'); },
-    die:     () => { beep(280, 0.25, 'sawtooth', 0.11, -150); beep(150, 0.48, 'sawtooth', 0.11, -90, 0.21); noiseBurst(0.35, 380, 0.8, 0.09, 'lowpass', 0.05); },
-    buy:     () => { beep(660, 0.09, 'sine', 0.075); beep(880, 0.09, 'sine', 0.075, 0, 0.08); beep(1320, 0.18, 'triangle', 0.08, 0, 0.16); }
+    coin: () => {
+      tone({ freq: 1318.5, dur: 0.07, type: 'sine', vol: 0.055, attack: 0.003, pan: -0.1 });
+      tone({ freq: 1760, dur: 0.15, type: 'triangle', vol: 0.052, attack: 0.003, delay: 0.055, pan: 0.1 });
+    },
+    pick: (type) => {
+      if (type === 'heal') {
+        chord([523.25, 659.25, 783.99], 0.18, 0.052, 'sine', 0.048);
+      } else if (type === 'shield') {
+        tone({ freq: 440, freqEnd: 880, dur: 0.18, type: 'triangle', vol: 0.055 });
+        tone({ freq: 660, freqEnd: 1320, dur: 0.18, type: 'sine', vol: 0.045, delay: 0.04 });
+      } else if (type === 'rage') {
+        tone({ freq: 220, freqEnd: 440, dur: 0.18, type: 'sawtooth', vol: 0.05, lpf: 1200, lpfEnd: 2800 });
+        tone({ freq: 330, freqEnd: 660, dur: 0.16, type: 'triangle', vol: 0.05, delay: 0.04 });
+      } else if (type === 'energy') {
+        tone({ freq: 580, freqEnd: 1180, dur: 0.13, type: 'sine', vol: 0.06 });
+        noise({ dur: 0.10, freq: 2400, freqEnd: 4200, q: 2.0, vol: 0.04, type: 'bandpass' });
+      } else if (type === 'ammo') {
+        tone({ freq: 420, freqEnd: 620, dur: 0.06, type: 'triangle', vol: 0.055 });
+        noise({ dur: 0.045, freq: 2400, q: 2.0, vol: 0.045, type: 'bandpass', delay: 0.04 });
+      } else {
+        chord([493.88, 739.99, 987.77], 0.16, 0.055, 'triangle', 0.05);
+      }
+    },
+    chest: () => {
+      tone({ freq: 160, freqEnd: 78, dur: 0.15, type: 'triangle', vol: 0.085 });
+      noise({ dur: 0.12, freq: 820, freqEnd: 340, q: 1.1, vol: 0.08, type: 'lowpass' });
+      chord([587.33, 880, 1174.66], 0.18, 0.05, 'sine', 0.055);
+    },
+    bossWarn: (act) => {
+      tone({ freq: act === 'slam' ? 140 : 195, freqEnd: act === 'slam' ? 88 : 290, dur: 0.24, type: 'triangle', vol: 0.075, lpf: 900 });
+      noise({ dur: 0.16, freq: 720, freqEnd: 1400, q: 1.6, vol: 0.045, type: 'bandpass', delay: 0.04 });
+    },
+    hurt: () => {
+      tone({ freq: 175, freqEnd: 58, dur: 0.19, type: 'sine', vol: 0.13, attack: 0.002 });
+      tone({ freq: 230, freqEnd: 92, dur: 0.16, type: 'sawtooth', vol: 0.06, lpf: 680, lpfEnd: 180 });
+      noise({ dur: 0.12, freq: 650, freqEnd: 190, q: 1.0, vol: 0.09, type: 'lowpass' });
+    },
+    die: () => {
+      tone({ freq: 320, freqEnd: 145, dur: 0.26, type: 'triangle', vol: 0.10, lpf: 1100 });
+      tone({ freq: 220, freqEnd: 82, dur: 0.48, type: 'sawtooth', vol: 0.07, delay: 0.16, lpf: 620, lpfEnd: 160 });
+      noise({ dur: 0.36, freq: 440, freqEnd: 120, q: 0.9, vol: 0.085, type: 'lowpass', delay: 0.05 });
+    },
+    win: () => {
+      chord([523.25, 659.25, 783.99, 1046.5], 0.28, 0.065, 'triangle', 0.08);
+      tone({ freq: 1046.5, dur: 0.38, type: 'sine', vol: 0.055, delay: 0.28 });
+    },
+    buy: () => {
+      chord([523.25, 659.25, 783.99, 1046.5], 0.18, 0.058, 'sine', 0.06);
+    }
   };
   function vibrate(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
 
@@ -939,17 +1085,18 @@
 
   const part = (m, o, c, r = 0, x = null) => (x ? Object.assign({ m, o, c, r }, x) : { m, o, c, r });
   const GL = { g: 1 }, TN = { t: 1 }, D1 = { dc: 1 }, D2 = { dc: 2 };
-  const sh = (c, k) => c.map(v => Math.min(255, v * k | 0));
+  const AG = (ag, extra = null) => (extra ? Object.assign({ ag }, extra) : { ag });
+  const sh = (c, k) => c.map(v => Math.min(255, Math.max(0, (v * k) | 0)));
   const BV = (hx, hy, hz, b, o, c, x = null, r = 0) => part(bevelMesh(hx, hy, hz, b), o, c, r, x);
   const BO = (hx, hy, hz, o, c, x = null, r = 0) => part(boxMesh(hx, hy, hz), o, c, r, x);
   const TP = (n, r1, r2, h, o, c, x = null, rot = 0) => part(taperMesh(n, r1, r2, h, rot), o, c, 0, x);
   const BL = (r, o, c, x = null, sy = 1, seg = 6, rings = 3) => part(ballMesh(r, seg, rings, sy), o, c, 0, x);
   const WG = (hx, hy, hz, o, c, x = null, r = 0) => part(wedgeMesh(hx, hy, hz), o, c, r, x);
   const GM = (w, ry, top, bot, o, c, x = null) => part(gemMesh(w, ry, top, bot), o, c, 0, x);
-  const BX = (hx, hy, hz, o, c, r = 0) => ({ m: boxMesh(hx, hy, hz), o, c, r });
-  const PR = (n, rd, h, o, c, r = 0) => ({ m: prismMesh(n, rd, h), o, c, r });
-  const CN = (n, rd, h, o, c, r = 0) => ({ m: coneN(n, rd, h), o, c, r });
-  const BP = (rd, h, o, c) => ({ m: bpMesh(rd, h), o, c, r: 0 });
+  const BX = (hx, hy, hz, o, c, r = 0, x = null) => part(boxMesh(hx, hy, hz), o, c, r, x);
+  const PR = (n, rd, h, o, c, r = 0, x = null) => part(prismMesh(n, rd, h, r), o, c, 0, x);
+  const CN = (n, rd, h, o, c, r = 0, x = null) => part(coneN(n, rd, h), o, c, r, x);
+  const BP = (rd, h, o, c, x = null) => part(bpMesh(rd, h), o, c, 0, x);
 
   const BRN = [120, 80, 45], GRN = [60, 150, 70], GRY = [140, 145, 155], WHT = [235, 235, 240], GLD = [255, 200, 60], RED = [210, 60, 60], DK = [50, 45, 55];
   const EYE_M = boxMesh(.085, .115, .02), PUP_M = boxMesh(.045, .07, .02), MOUTH_M = boxMesh(.1, .016, .02);
@@ -963,40 +1110,146 @@
     return a;
   };
   const BLUSH = (z, y, dx, s = .7) => [-1, 1].map(sx => ({ m: EYE_M, o: [sx * dx, y, z], c: [255, 140, 165], r: 0, s, dc: 1 }));
+  // Общие сочленённые ноги и руки для всех геометрических фигур
+  const LEGS = (cBoot, cTrim, yFoot = -.42, spread = .22, sc = 1) => [
+    BV(.11 * sc, .08 * sc, .13 * sc, .02 * sc, [-spread, yFoot + .09 * sc, 0], sh(cBoot, .82), AG('legL')),
+    BV(.11 * sc, .08 * sc, .13 * sc, .02 * sc, [spread, yFoot + .09 * sc, 0], sh(cBoot, .82), AG('legR')),
+    BV(.13 * sc, .065 * sc, .18 * sc, .02 * sc, [-spread, yFoot, .04 * sc], cBoot, AG('legL')),
+    BV(.13 * sc, .065 * sc, .18 * sc, .02 * sc, [spread, yFoot, .04 * sc], cBoot, AG('legR')),
+    BO(.135 * sc, .025 * sc, .05 * sc, [-spread, yFoot - .04 * sc, .17 * sc], cTrim, AG('legL', D1)),
+    BO(.135 * sc, .025 * sc, .05 * sc, [spread, yFoot - .04 * sc, .17 * sc], cTrim, AG('legR', D1))
+  ];
+  const ARMS = (cArm, cPad, ySh = .18, spread = .61, sc = 1) => [
+    BV(.13 * sc, .11 * sc, .14 * sc, .035 * sc, [-spread, ySh, 0], cPad, AG('armL')),
+    BV(.13 * sc, .11 * sc, .14 * sc, .035 * sc, [spread, ySh, 0], cPad, AG('armR')),
+    BV(.095 * sc, .16 * sc, .095 * sc, .025 * sc, [-spread, ySh - .19 * sc, .06 * sc], cArm, AG('armL')),
+    BV(.095 * sc, .16 * sc, .095 * sc, .025 * sc, [spread, ySh - .19 * sc, .06 * sc], cArm, AG('armR')),
+    BV(.105 * sc, .095 * sc, .12 * sc, .028 * sc, [-spread, ySh - .31 * sc, .19 * sc], sh(cPad, 1.1), AG('armL')),
+    BV(.105 * sc, .095 * sc, .12 * sc, .028 * sc, [spread, ySh - .31 * sc, .19 * sc], sh(cPad, 1.1), AG('armR'))
+  ];
 
   const HERO = {
-    cube: (c) => [BV(.5, .5, .5, .13, [0, 0, 0], c), TP(6, .04, .04, .2, [0, .6, 0], DK), BL(.08, [0, .74, 0], GLD, GL),
-      ...FACE(.5, .12, .2, 1), ...BLUSH(.5, -.04, .31)],
-    pyramid: (c) => [part(pyramidMesh(), [0, 0, 0], c), BV(.58, .06, .58, .03, [0, -.48, 0], sh(c, .7)), BL(.1, [0, .62, 0], [255, 245, 190], GL),
-      ...FACE(.315, -.02, .17, .85)],
-    prism: (c) => [part(prismMesh(3, .66, 1, -PI / 2), [0, 0, 0], c), TP(3, .72, .72, .08, [0, -.36, 0], sh(c, .7), null, -PI / 2),
-      BL(.1, [0, .58, 0], [255, 235, 250], GL), ...FACE(.335, .12, .22, 1), ...BLUSH(.335, -.04, .38, .6)],
-    diamond: (c) => [GM(.44, .2, .72, .72, [0, 0, 0], c), TP(4, .16, 0, .28, [0, .74, 0], sh(c, 1.35), GL),
-      TP(4, 0, .16, .28, [0, -.74, 0], sh(c, 1.35), GL), ...FACE(.43, .02, .17, .8)],
-    hex: (c) => [part(prismMesh(6, .56, 1), [0, 0, 0], c), TP(6, .6, .6, .08, [0, .47, 0], sh(c, .8)), TP(6, .6, .6, .08, [0, -.47, 0], sh(c, .7)),
-      TP(6, .3, .2, .2, [0, .6, 0], sh(c, 1.3)), ...FACE(.49, .1, .2, 1), ...BLUSH(.49, -.04, .33, .6)],
-    cylinder: (c) => [part(prismMesh(8, .52, 1), [0, 0, 0], c), TP(8, .56, .56, .1, [0, .33, 0], [92, 96, 108]), TP(8, .56, .56, .1, [0, -.33, 0], [92, 96, 108]),
-      TP(8, .46, .46, .05, [0, .53, 0], [225, 105, 40]), BL(.06, [0, .58, 0], DK), ...FACE(.512, 0, .2, .9)],
-    tower: (c) => [BV(.38, .85, .38, .06, [0, 0, 0], c), BV(.45, .06, .45, .02, [0, .83, 0], sh(c, .8)),
-      ...[[-1, -1], [1, -1], [1, 1], [-1, 1]].map(p => BO(.1, .1, .1, [p[0] * .33, .98, p[1] * .33], sh(c, 1.15))),
-      BO(.035, .11, .02, [0, .55, .39], DK, D1), BO(.13, .17, .02, [0, -.68, .39], [58, 50, 60], D1), ...FACE(.39, .22, .15, .85)],
-    cone: (c) => [TP(8, .55, 0, 1.15, [0, .075, 0], c, null, PI / 8), TP(8, .58, .58, .08, [0, -.46, 0], sh(c, .7), null, PI / 8),
-      BL(.08, [0, .72, 0], [255, 215, 90], GL), ...FACE(.29, .02, .1, .55, null, false)],
-    crystal: (c) => [part(crystalMesh(), [0, 0, 0], c), BL(.1, [0, .84, 0], sh(c, 1.45), GL, 1.2),
-      part(bpMesh(.13, .3), [.58, .15, .12], sh(c, 1.2)), part(bpMesh(.1, .24), [-.55, -.12, -.15], sh(c, .9)),
-      ...FACE(.365, .1, .13, .7, null, false)],
-    disc: (c) => [part(prismMesh(8, .66, .45, PI / 8), [0, 0, 0], c), TP(8, .68, .68, .07, [0, -.1, 0], sh(c, .7), null, PI / 8),
-      BL(.32, [0, .22, 0], [165, 230, 255], null, .7, 6, 3), BL(.05, [.58, 0, 0], [255, 120, 80], GL), BL(.05, [-.58, 0, 0], [255, 120, 80], GL),
-      ...FACE(.648, 0, .22, .55, null, false)],
-    penta: (c) => [part(prismMesh(5, .58, 1, .9425), [0, 0, 0], c), TP(5, .6, .6, .1, [0, -.4, 0], sh(c, .7), null, .9425),
-      TP(8, .22, .22, .06, [0, .53, 0], GLD), TP(8, .14, .14, .08, [0, .53, 0], [255, 235, 140]), ...FACE(.47, .12, .17, 1), ...BLUSH(.47, -.04, .29, .6)],
-    shadow: (c) => [BV(.5, .5, .5, .13, [0, 0, 0], c), WG(.52, .2, .52, [0, .64, 0], sh(c, .75)), BO(.52, .04, .52, [0, -.46, 0], [45, 35, 80]),
-      BL(.08, [-.72, .3, 0], [150, 100, 255], GL), BL(.06, [.72, .5, .1], [150, 100, 255], GL),
-      ...FACE(.5, .08, .2, 1.05, [190, 130, 255], false)],
-    king: (c) => [part(prismMesh(8, .6, 1.15, PI / 8), [0, 0, 0], c), BO(.5, .45, .04, [0, 0, -.58], [170, 30, 40]),
-      TP(8, .62, .62, .07, [0, -.25, 0], GLD, null, PI / 8), TP(8, .5, .56, .18, [0, .66, 0], GLD, null, PI / 8),
-      ...[0, 1, 2, 3, 4].map(i => { const a = i / 5 * TAU; return TP(4, .07, 0, .22, [Math.cos(a) * .4, .86, Math.sin(a) * .4], GLD); }),
-      BL(.06, [0, .66, .53], RED, GL), BO(.16, .12, .02, [0, -.18, .555], WHT, D1), ...FACE(.555, .13, .2, .9, null, false)]
+    cube: (c) => [
+      BV(.47, .39, .47, .12, [0, .09, 0], c, TN),
+      BO(.49, .05, .49, [0, -.12, 0], DK), BO(.09, .055, .025, [0, -.12, .495], GLD, D1),
+      BV(.22, .18, .12, .03, [0, .08, -.48], sh(c, .65)), BL(.05, [0, .1, -.59], [120, 225, 255], GL),
+      BV(.46, .065, .48, .02, [0, .48, 0], sh(c, .78), AG('head')),
+      TP(6, .045, .035, .18, [0, .6, 0], DK, AG('head')), BL(.085, [0, .73, 0], GLD, AG('head', GL)),
+      ...ARMS(c, sh(c, .75), .16, .6), ...LEGS(DK, sh(c, 1.25), -.42, .22),
+      ...FACE(.47, .16, .18, 1), ...BLUSH(.47, .01, .29)
+    ],
+    pyramid: (c) => [
+      part(pyramidMesh(), [0, .08, 0], c, 0, TN),
+      BV(.54, .065, .54, .03, [0, -.36, 0], sh(c, .68)),
+      TP(4, .26, .16, .08, [0, .34, 0], GLD, AG('head'), PI / 4),
+      BL(.105, [0, .72, 0], [255, 245, 190], AG('head', GL)),
+      BO(.14, .06, .02, [0, -.36, .545], [80, 225, 245], D1),
+      ...ARMS(c, GLD, .04, .56, .88), ...LEGS(sh(c, .55), GLD, -.43, .21, .92),
+      ...FACE(.32, .05, .16, .82)
+    ],
+    prism: (c) => [
+      part(prismMesh(3, .62, .86, -PI / 2), [0, .09, 0], c, 0, TN),
+      TP(3, .67, .67, .07, [0, -.26, 0], sh(c, .68), null, -PI / 2),
+      TP(3, .44, .44, .06, [0, .54, 0], GLD, AG('head'), -PI / 2),
+      BL(.1, [0, .66, 0], [255, 235, 250], AG('head', GL)),
+      WG(.12, .22, .08, [-.48, .12, -.1], sh(c, 1.2)), WG(.12, .22, .08, [.48, .12, -.1], sh(c, 1.2)),
+      ...ARMS(c, sh(c, 1.2), .12, .62, .9), ...LEGS([65, 50, 95], [255, 165, 235], -.43, .22, .92),
+      ...FACE(.315, .17, .2, .95), ...BLUSH(.315, .02, .35, .58)
+    ],
+    diamond: (c) => [
+      GM(.43, .19, .68, .62, [0, .1, 0], c, TN),
+      TP(4, .18, 0, .26, [0, .82, 0], sh(c, 1.38), AG('head', GL)),
+      TP(4, 0, .16, .24, [0, -.58, 0], sh(c, 1.3), GL),
+      BP(.11, .24, [-.62, .25, .08], sh(c, 1.35), AG('orbit', GL)),
+      BP(.11, .24, [.62, .25, -.08], sh(c, 1.35), AG('orbit', GL)),
+      ...ARMS(sh(c, .85), sh(c, 1.35), .12, .58, .86), ...LEGS([35, 95, 128], [165, 245, 255], -.58, .22, .88),
+      ...FACE(.42, .11, .16, .78)
+    ],
+    hex: (c) => [
+      part(prismMesh(6, .52, .84), [0, .09, 0], c, 0, TN),
+      TP(6, .57, .57, .08, [0, .48, 0], sh(c, .78), AG('head')),
+      TP(6, .57, .57, .08, [0, -.28, 0], sh(c, .68)),
+      TP(6, .28, .18, .18, [0, .61, 0], sh(c, 1.3), AG('head')),
+      GM(.09, .04, .12, .12, [0, .06, .48], [130, 255, 175], { dc: 1, g: 1 }),
+      ...ARMS(c, sh(c, 1.2), .16, .62, .92), ...LEGS(DK, [130, 245, 165], -.43, .22, .92),
+      ...FACE(.455, .17, .18, .92), ...BLUSH(.455, .03, .31, .56)
+    ],
+    cylinder: (c) => [
+      part(prismMesh(8, .48, .84), [0, .09, 0], c, 0, TN),
+      TP(8, .53, .53, .09, [0, .36, 0], [92, 96, 108]),
+      TP(8, .53, .53, .09, [0, -.22, 0], [92, 96, 108]),
+      TP(8, .42, .42, .05, [0, .54, 0], [225, 105, 40], AG('head')),
+      BL(.065, [0, .6, 0], GLD, AG('head', GL)),
+      TP(6, .06, .06, .34, [-.26, .22, -.46], GRY), TP(6, .06, .06, .34, [.26, .22, -.46], GRY),
+      ...ARMS(sh(c, .9), [92, 96, 108], .18, .6, .95), ...LEGS([70, 74, 86], [235, 145, 65], -.43, .22, .95),
+      ...FACE(.472, .09, .18, .88)
+    ],
+    tower: (c) => [
+      BV(.36, .72, .36, .06, [0, .11, 0], c, TN),
+      BV(.44, .07, .44, .02, [0, .82, 0], sh(c, .78), AG('head')),
+      ...[[-1, -1], [1, -1], [1, 1], [-1, 1]].map(p => BO(.1, .11, .1, [p[0] * .32, .97, p[1] * .32], sh(c, 1.15), AG('head'))),
+      BO(.04, .12, .02, [0, .56, .37], DK, D1), BO(.14, .2, .02, [0, -.44, .37], [58, 50, 60], D1),
+      BV(.16, .16, .04, .02, [0, .1, .38], GLD, D1),
+      ...ARMS(sh(c, .85), sh(c, 1.15), .26, .52, 1.0), ...LEGS([78, 82, 98], GLD, -.74, .2, 1.05),
+      ...FACE(.37, .3, .14, .82)
+    ],
+    cone: (c) => [
+      TP(8, .52, 0, 1.05, [0, .18, 0], c, TN, PI / 8),
+      TP(8, .55, .55, .075, [0, -.31, 0], sh(c, .68), null, PI / 8),
+      BL(.085, [0, .78, 0], [255, 215, 90], AG('head', GL)),
+      WG(.08, .22, .16, [-.46, -.05, -.12], sh(c, 1.25)), WG(.08, .22, .16, [.46, -.05, -.12], sh(c, 1.25)),
+      ...ARMS(c, [255, 160, 75], .02, .54, .86), ...LEGS(DK, [255, 145, 80], -.43, .21, .9),
+      ...FACE(.28, .11, .095, .52, null, false)
+    ],
+    crystal: (c) => [
+      part(crystalMesh(), [0, .12, 0], c, 0, TN),
+      BL(.11, [0, .92, 0], sh(c, 1.45), AG('head', GL), 1.2),
+      BP(.13, .3, [.56, .24, .1], sh(c, 1.25), AG('orbit')), BP(.1, .24, [-.54, -.04, -.12], sh(c, .95), AG('orbit')),
+      BP(.09, .22, [0, .28, -.54], sh(c, 1.3), AG('orbit', GL)),
+      ...ARMS(sh(c, .9), sh(c, 1.35), .14, .56, .84), ...LEGS(sh(c, .65), [180, 255, 240], -.65, .21, .86),
+      ...FACE(.36, .2, .12, .68, null, false)
+    ],
+    disc: (c) => [
+      part(prismMesh(8, .64, .38, PI / 8), [0, .12, 0], c, 0, TN),
+      TP(8, .67, .67, .065, [0, .02, 0], sh(c, .72), null, PI / 8),
+      BL(.31, [0, .31, 0], [165, 230, 255], AG('head'), .68, 6, 3),
+      BL(.06, [.58, .12, 0], [255, 120, 80], GL), BL(.06, [-.58, .12, 0], [255, 120, 80], GL),
+      BV(.14, .05, .22, .015, [-.26, -.26, .02], DK, AG('legL')),
+      BV(.14, .05, .22, .015, [.26, -.26, .02], DK, AG('legR')),
+      BO(.14, .02, .06, [-.26, -.26, .24], [120, 235, 255], AG('legL', GL)),
+      BO(.14, .02, .06, [.26, -.26, .24], [120, 235, 255], AG('legR', GL)),
+      ...ARMS(sh(c, .85), [120, 225, 255], .12, .68, .78),
+      ...FACE(.635, .12, .2, .52, null, false)
+    ],
+    penta: (c) => [
+      part(prismMesh(5, .54, .84, .9425), [0, .09, 0], c, 0, TN),
+      TP(5, .58, .58, .085, [0, -.28, 0], sh(c, .7), null, .9425),
+      TP(8, .22, .22, .06, [0, .54, 0], GLD, AG('head')),
+      TP(8, .14, .14, .08, [0, .56, 0], [255, 235, 140], AG('head', GL)),
+      BO(.16, .16, .03, [0, .08, -.48], GLD),
+      ...ARMS(c, GLD, .15, .6, .9), ...LEGS([48, 86, 62], GLD, -.43, .22, .92),
+      ...FACE(.44, .18, .16, .94), ...BLUSH(.44, .03, .27, .55)
+    ],
+    shadow: (c) => [
+      BV(.47, .39, .47, .12, [0, .09, 0], c, TN),
+      WG(.52, .21, .52, [0, .65, 0], sh(c, .7), AG('head')),
+      BO(.49, .04, .49, [0, -.24, 0], [45, 35, 80]),
+      BO(.42, .42, .035, [0, -.05, -.49], [58, 42, 102], AG('cape')),
+      BL(.08, [-.68, .34, 0], [150, 100, 255], AG('orbit', GL)),
+      BL(.065, [.68, .5, .1], [150, 100, 255], AG('orbit', GL)),
+      ...ARMS(sh(c, .78), [120, 82, 195], .16, .6, .95), ...LEGS([32, 26, 56], [175, 125, 255], -.43, .22, .92),
+      ...FACE(.47, .15, .18, 1.0, [190, 130, 255], false)
+    ],
+    king: (c) => [
+      part(prismMesh(8, .55, .94, PI / 8), [0, .1, 0], c, 0, TN),
+      BO(.48, .52, .04, [0, -.04, -.54], [170, 30, 40], AG('cape')),
+      TP(8, .58, .58, .07, [0, -.2, 0], GLD, null, PI / 8),
+      TP(8, .48, .54, .17, [0, .66, 0], GLD, AG('head'), PI / 8),
+      ...[0, 1, 2, 3, 4].map(i => { const a = i / 5 * TAU; return TP(4, .065, 0, .22, [Math.cos(a) * .38, .86, Math.sin(a) * .38], GLD, AG('head')); }),
+      BL(.06, [0, .66, .51], RED, AG('head', GL)), BO(.16, .12, .02, [0, -.12, .525], WHT, D1),
+      ...ARMS(c, GLD, .2, .64, .98), ...LEGS([85, 58, 36], GLD, -.5, .23, .98),
+      ...FACE(.515, .2, .18, .88, null, false)
+    ]
   };
 
   const SKINS = [
@@ -1018,7 +1271,7 @@
       ab: '💥 Крит: 20% ударов наносят x2 урона', crit: 0.2 },
     { id: 'crystal',  name: 'Кристалл',   price: 400, color: [120, 230, 200], hh: 0.78, mesh: crystalMesh(),
       ab: '🧲 Притягивает предметы с 5 клеток', mag: 5 },
-    { id: 'disc',     name: 'Блин',       price: 450, color: [255, 220, 90],  hh: 0.23, mesh: prismMesh(10, .66, .45),
+    { id: 'disc',     name: 'Блин',       price: 450, color: [255, 220, 90],  hh: 0.34, mesh: prismMesh(10, .66, .45),
       ab: '💨 Реактивный: скорость +35%, но всего 80 HP', spd: 1.35, hp: 80 },
     { id: 'penta',    name: 'Пентагон',   price: 500, color: [90, 200, 110],  hh: 0.5, mesh: prismMesh(5, .58, 1, PI / 2),
       ab: '💰 Богач: монеты +50%', coinm: 1.5 },
@@ -1052,28 +1305,49 @@
   WALL_MESH.fancy = true;
 
   const BOT_PARTS = [
-    BV(.5, .44, .5, .12, [0, 0, 0], BOT_COLOR, TN),
-    BO(.53, .08, .53, [0, -.04, 0], [54, 62, 58]),
-    BO(.52, .06, .52, [0, -.16, 0], [64, 52, 44]), BO(.09, .06, .02, [0, -.16, .525], GLD, D1),
-    BL(.065, [0, .06, .525], [255, 85, 70], { dc: 1, g: 1 }),
-    BV(.55, .11, .55, .06, [0, .47, 0], [82, 90, 108]), BO(.16, .045, .03, [0, .47, .55], [225, 82, 72], D1),
-    BV(.16, .12, .16, .04, [-.64, .18, 0], [95, 105, 122]), BV(.16, .12, .16, .04, [.64, .18, 0], [95, 105, 122]),
-    BV(.11, .26, .11, .04, [-.64, -.04, .12], BOT_COLOR, TN), BV(.11, .26, .11, .04, [.64, -.04, .12], BOT_COLOR, TN),
-    BV(.12, .11, .2, .03, [-.64, -.24, .38], sh(BOT_COLOR, .8), TN), BV(.12, .11, .2, .03, [.64, -.24, .38], sh(BOT_COLOR, .8), TN),
-    BO(.15, .08, .19, [-.25, -.44, .06], DK), BO(.15, .08, .19, [.25, -.44, .06], DK),
-    TP(6, .028, .028, .32, [.26, .72, 0], DK), BL(.065, [.26, .91, 0], [255, 70, 60], GL),
-    { m: EYE_M, o: [-.2, .14, .5], c: [250, 240, 230], r: 0, s: .95, dc: 1 }, { m: EYE_M, o: [.2, .14, .5], c: [250, 240, 230], r: 0, s: .95, dc: 1 },
-    { m: PUP_M, o: [-.2, .13, .52], c: [255, 50, 50], r: 0, s: .95, dc: 2, g: 1 }, { m: PUP_M, o: [.2, .13, .52], c: [255, 50, 50], r: 0, s: .95, dc: 2, g: 1 },
-    BO(.14, .024, .02, [-.2, .3, .5], DK, D2), BO(.14, .024, .02, [.2, .3, .5], DK, D2),
-    BO(.17, .045, .02, [0, -.06, .5], [40, 22, 30], D1), BO(.025, .03, .02, [-.08, -.04, .52], WHT, D2), BO(.025, .03, .02, [.08, -.04, .52], WHT, D2)
+    // Бронированный корпус и реактор
+    BV(.46, .37, .46, .11, [0, .1, 0], BOT_COLOR, TN),
+    BO(.48, .08, .48, [0, .02, 0], [54, 62, 58]),
+    BO(.47, .055, .47, [0, -.12, 0], [64, 52, 44]), BO(.09, .055, .02, [0, -.12, .475], GLD, D1),
+    BL(.065, [0, .06, .48], [255, 85, 70], { dc: 1, g: 1 }),
+    // Наспинный тактический ранец / энергоблок
+    BV(.24, .22, .12, .03, [0, .1, -.47], [68, 76, 88]),
+    BL(.05, [-.12, .12, -.56], [255, 95, 70], GL), BL(.05, [.12, .12, -.56], [255, 95, 70], GL),
+    // Шлем, козырёк, злое лицо и антенна
+    BV(.51, .11, .51, .05, [0, .5, 0], [82, 90, 108], AG('head')),
+    BO(.18, .045, .03, [0, .5, .51], [225, 82, 72], AG('head', D1)),
+    TP(6, .028, .025, .28, [.24, .72, 0], DK, AG('head')), BL(.065, [.24, .89, 0], [255, 70, 60], AG('head', GL)),
+    TP(6, .024, .02, .2, [-.24, .68, 0], DK, AG('head')),
+    { m: EYE_M, o: [-.19, .18, .46], c: [250, 240, 230], r: 0, s: .92, dc: 1 },
+    { m: EYE_M, o: [.19, .18, .46], c: [250, 240, 230], r: 0, s: .92, dc: 1 },
+    { m: PUP_M, o: [-.19, .17, .48], c: [255, 50, 50], r: 0, s: .92, dc: 2, g: 1 },
+    { m: PUP_M, o: [.19, .17, .48], c: [255, 50, 50], r: 0, s: .92, dc: 2, g: 1 },
+    BO(.13, .024, .02, [-.19, .33, .46], DK, D2), BO(.13, .024, .02, [.19, .33, .46], DK, D2),
+    BO(.17, .045, .02, [0, -.01, .46], [40, 22, 30], D1),
+    BO(.025, .03, .02, [-.075, .01, .48], WHT, D2), BO(.025, .03, .02, [.075, .01, .48], WHT, D2),
+    // Сочленённые руки (наплечники + предплечья + кулаки) и ноги (бёдра + сапоги)
+    BV(.16, .12, .16, .04, [-.61, .21, 0], [95, 105, 122], AG('armL')),
+    BV(.16, .12, .16, .04, [.61, .21, 0], [95, 105, 122], AG('armR')),
+    BV(.105, .21, .105, .03, [-.61, .01, .08], BOT_COLOR, AG('armL', TN)),
+    BV(.105, .21, .105, .03, [.61, .01, .08], BOT_COLOR, AG('armR', TN)),
+    BV(.115, .1, .17, .03, [-.61, -.16, .27], [78, 86, 100], AG('armL')),
+    BV(.115, .1, .17, .03, [.61, -.16, .27], [78, 86, 100], AG('armR')),
+    BV(.12, .1, .13, .025, [-.23, -.29, .01], [72, 82, 76], AG('legL')),
+    BV(.12, .1, .13, .025, [.23, -.29, .01], [72, 82, 76], AG('legR')),
+    BV(.145, .075, .19, .025, [-.23, -.42, .06], DK, AG('legL')),
+    BV(.145, .075, .19, .025, [.23, -.42, .06], DK, AG('legR'))
   ];
   const BOSS_PARTS = BOT_PARTS.concat([
-    TP(6, .16, 0, .68, [-.33, .92, .05], [238, 224, 192]), TP(6, .16, 0, .68, [.33, .92, .05], [238, 224, 192]),
-    TP(6, .12, .15, .14, [0, .61, 0], GLD),
-    BL(.09, [0, .06, .54], [255, 130, 50], { dc: 2, g: 1 }),
-    TP(4, .13, 0, .38, [-.74, .38, 0], [238, 224, 192]), TP(4, .13, 0, .38, [.74, .38, 0], [238, 224, 192]),
-    TP(4, .1, 0, .28, [-.74, .13, .22], [238, 224, 192]), TP(4, .1, 0, .28, [.74, .13, .22], [238, 224, 192]),
-    BO(.22, .035, .02, [0, -.06, .53], [255, 120, 60], D2, 0)
+    TP(6, .15, 0, .66, [-.32, .91, .04], [238, 224, 192], AG('head')),
+    TP(6, .15, 0, .66, [.32, .91, .04], [238, 224, 192], AG('head')),
+    TP(6, .13, .16, .14, [0, .63, 0], GLD, AG('head')),
+    BL(.09, [0, .06, .51], [255, 130, 50], { dc: 2, g: 1 }),
+    BO(.46, .54, .04, [0, -.04, -.54], [125, 30, 50], AG('cape')),
+    TP(4, .13, 0, .38, [-.72, .42, 0], [238, 224, 192], AG('armL')),
+    TP(4, .13, 0, .38, [.72, .42, 0], [238, 224, 192], AG('armR')),
+    BP(.12, .24, [-.78, .58, 0], [255, 110, 60], AG('orbit', GL)),
+    BP(.12, .24, [.78, .58, 0], [255, 110, 60], AG('orbit', GL)),
+    BO(.22, .035, .02, [0, -.01, .49], [255, 120, 60], D2, 0)
   ]);
   const CHEST_PARTS = [
     BV(.72, .35, .52, .06, [0, .35, 0], [148, 92, 44]),
@@ -1513,11 +1787,15 @@
     const yaw = (p) => [p[0] * ca + p[2] * sa, p[1], -p[0] * sa + p[2] * ca];
     c.fillStyle = 'rgba(0,0,0,.32)'; c.beginPath(); c.ellipse(ox, oy + S * 0.82, S * 0.85, S * 0.25, 0, 0, TAU); c.fill();
     const fl = [];
-    for (const q of (parts || [{ m: mesh, o: [0, 0, 0], c: color, r: 0 }])) {
+    const srcParts = parts || [{ m: mesh, o: [0, 0, 0], c: color, r: 0 }];
+    for (let qi = 0; qi < srcParts.length; qi++) {
+      const q = srcParts[qi];
       const pc = Math.cos(q.r || 0), ps = Math.sin(q.r || 0), ms = q.s || 1;
       const isDecal = (q.dc || 0) > 0;
       const oRad = Math.hypot(q.o[0], q.o[2]);
-      const loc = (p) => [(p[0] * pc + p[2] * ps) * ms + q.o[0], p[1] * ms + q.o[1], (-p[0] * ps + p[2] * pc) * ms + q.o[2]];
+      const dyOrb = q.ag === 'orbit' ? Math.sin(t * 3.1 + qi * 1.7) * 0.08 : 0;
+      const dyBreathe = (q.ag === 'head' || q.ag === 'armL' || q.ag === 'armR') ? Math.sin(t * 2.4) * 0.018 : 0;
+      const loc = (p) => [(p[0] * pc + p[2] * ps) * ms + q.o[0], p[1] * ms + q.o[1] + dyOrb + dyBreathe, (-p[0] * ps + p[2] * pc) * ms + q.o[2]];
       for (const f of q.m.f) {
         if (isDecal && oRad > 0.08) {
           const lx = f.n[0] * pc + f.n[2] * ps, lz = -f.n[0] * ps + f.n[2] * pc;
@@ -2192,14 +2470,14 @@
   let curMap = null, gridW = 21, gridH = 21, ARENA = 21;
   let walls = [], wallList = [], chests = [], pickups = [], bots = [], decos = [], decoCell = {}, eb = [], bossDiff = -1, fromEditor = false, boss = null;
   const bullets = [], fx = [], sparks = [], texts = [], rings = [], muzzleFlashes = [], ambParticles = [];
-  const player = { x: 0, z: 0, heading: 0, speed: 0, bob: 0, swing: null, hp: 100 };
+  const player = { x: 0, z: 0, heading: 0, speed: 0, bob: 0, pitch: 0, roll: 0, twist: 0, swing: null, hp: 100 };
   let MAXHP = 100;
   let spT = 0, laterQ = [], zones = [], beams = [], turrets = [], dashT = 0, dashDir = [0, 1], dashHit = [];
   let slots = [null, null, null], ammoMap = {}, aimOn = false, sel = null, kills = 0, runCoins = 0, atkCd = 0, time = 0, speedT = 0, rageT = 0, hurtT = 0, shieldT = 0, magnetT = 0, darkMode = false, lastMapIdx = 0;
   let spawn = [0, 0], sinceHit = 0;
   let camShake = 0, fovKick = 0, hitMarkerT = 0, hitMarkerCrit = false, fireRetT = 0;
   let dashCd = 0, dashDodgeT = 0, dashDodgeDir = [0, 1];
-  let swingDir = 1, killStreak = 0, streakT = 0, fpSwayX = 0, fpSwayY = 0, lastBobHalf = 0;
+  let swingDir = 1, killStreak = 0, streakT = 0, fpSwayX = 0, fpSwayY = 0, lastBobHalf = 0, spawnGraceT = 0;
 
   const stick = { x: 0, y: 0 };
   let atkHeld = false;
@@ -2266,10 +2544,16 @@
     return out;
   }
   function fillPoly3(pts, style) {
-    const out = clipNear(pts);
+    let anyBehind = false, anyFront = false;
+    for (let i = 0; i < pts.length; i++) {
+      if (depthOf(pts[i][0], pts[i][1], pts[i][2]) < NEAR) anyBehind = true;
+      else anyFront = true;
+    }
+    if (!anyFront) return;
+    const out = anyBehind ? clipNear(pts) : pts;
     if (out.length < 3) return;
     ctx.beginPath();
-    for (let i = 0; i < out.length; i++) { const s = proj(...out[i]); i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); }
+    for (let i = 0; i < out.length; i++) { const s = proj(out[i][0], out[i][1], out[i][2]); i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); }
     ctx.closePath(); ctx.fillStyle = style; ctx.fill();
   }
   function circle3(x, z, r, y = 0.03, n = 12) {
@@ -2368,42 +2652,149 @@
     }
   }
 
-  function drawModel(parts, x, y, z, h, sc = 1, flash = 0, tint = null) {
+  function xformBodyVec(lx, ly, lz, h, pitch = 0, roll = 0, twist = 0) {
+    let x = lx, y = ly, z = lz;
+    if (twist) {
+      const ct = Math.cos(twist), st = Math.sin(twist);
+      const nx = x * ct + z * st, nz = -x * st + z * ct;
+      x = nx; z = nz;
+    }
+    if (pitch) {
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const ny = y * cp - z * sp, nz = z * cp + y * sp;
+      y = ny; z = nz;
+    }
+    if (roll) {
+      const cr = Math.cos(roll), sr = Math.sin(roll);
+      const nx = x * cr + y * sr, ny = y * cr - x * sr;
+      x = nx; y = ny;
+    }
+    const ch = Math.cos(h), sh = Math.sin(h);
+    return [x * ch + z * sh, y, -x * sh + z * ch];
+  }
+
+  function drawModel(parts, x, y, z, h, sc = 1, flash = 0, tint = null, anim = null) {
     const depth = depthOf(x, y + 0.5 * sc, z);
     if (depth < (fpv ? -1.2 : 0.55)) return;
     if (!inHorizontalCone(x, z, depth)) return;
 
     ctx.globalAlpha = 1;
     const ca = Math.cos(h), sa = Math.sin(h);
+    const hasAnim = !!anim;
+    const bPitch = hasAnim ? (anim.pitch || 0) : 0;
+    const bRoll = hasAnim ? (anim.roll || 0) : 0;
+    const bTwist = hasAnim ? (anim.twist || 0) : 0;
+    const aSpd = hasAnim ? clamp(anim.spd || 0, 0, 1.4) : 0;
+    const aPh = hasAnim ? (anim.phase || 0) : 0;
+    const aIdle = hasAnim ? (anim.idleT || 0) : 0;
+    const aAtk = hasAnim ? (anim.atk || 0) : 0;
+    const sSin = hasAnim ? Math.sin(aPh) : 0;
+    const cbp = Math.cos(bPitch), sbp = Math.sin(bPitch);
+    const cbr = Math.cos(bRoll), sbr = Math.sin(bRoll);
+
     faceScratch.length = 0;
     for (let qi = 0; qi < parts.length; qi++) {
       const q = parts[qi];
-      const ox = (q.o[0] * ca + q.o[2] * sa) * sc;
-      const oz = (-q.o[0] * sa + q.o[2] * ca) * sc;
-      const cx = x + ox;
-      const cyy = y + q.o[1] * sc;
-      const cz = z + oz;
+      const ag = hasAnim ? q.ag : null;
+      let ox = q.o[0], oy = q.o[1], oz = q.o[2];
+      let locPitch = 0, partYaw = 0, partTwist = bTwist;
+
+      if (hasAnim) {
+        if (ag === 'legL' || ag === 'legR') {
+          const side = ag === 'legL' ? 1 : -1;
+          const swing = side * sSin * 0.64 * aSpd;
+          const pivY = -0.2;
+          const dy = oy - pivY;
+          const cp = Math.cos(-swing), sp = Math.sin(-swing);
+          oz = oz * cp + dy * sp;
+          oy = pivY + dy * cp - q.o[2] * sp + Math.max(0, side * sSin) * 0.08 * aSpd;
+          locPitch = -swing;
+          partTwist = bTwist * 0.25;
+        } else if (ag === 'armL' || ag === 'armR') {
+          const isR = ag === 'armR';
+          const side = isR ? 1 : -1;
+          let swing = side * sSin * 0.56 * aSpd;
+          if (isR) swing += aAtk * 1.15;
+          else swing -= Math.abs(aAtk) * 0.25;
+          const pivY = 0.18;
+          const dy = oy - pivY;
+          const cp = Math.cos(-swing), sp = Math.sin(-swing);
+          oz = oz * cp + dy * sp;
+          oy = pivY + dy * cp - q.o[2] * sp + Math.sin(aIdle * 2.4) * 0.018;
+          ox += side * (0.03 * aSpd + Math.abs(bRoll) * 0.06);
+          locPitch = -swing;
+          if (isR && aAtk) partYaw = aAtk * 0.22 * (anim.atkDir || 1);
+        } else if (ag === 'head') {
+          oy += Math.sin(aIdle * 2.4) * 0.016 + Math.abs(sSin) * 0.025 * aSpd;
+          locPitch = -bPitch * 0.28;
+        } else if (ag === 'cape') {
+          const flap = 0.22 * aSpd + Math.sin(aIdle * 3.8 + aPh * 2) * (0.04 + 0.07 * aSpd);
+          const pivY = 0.22;
+          const dy = oy - pivY;
+          const cp = Math.cos(-flap), sp = Math.sin(-flap);
+          oz = oz * cp + dy * sp;
+          oy = pivY + dy * cp - q.o[2] * sp;
+          locPitch = -flap;
+        } else if (ag === 'orbit') {
+          oy += Math.sin(aIdle * 3.1 + qi * 1.8) * 0.085;
+          partYaw = aIdle * 1.3;
+          partTwist = 0;
+        }
+      }
+
+      const qr = (q.r || 0) + partYaw;
+      const cr = Math.cos(qr), sr = Math.sin(qr);
+      const clp = Math.cos(locPitch), slp = Math.sin(locPitch);
+      const ctw = Math.cos(partTwist), stw = Math.sin(partTwist);
+
+      const tx2 = ox * ctw + oz * stw, ty2 = oy, tz2 = -ox * stw + oz * ctw;
+      const tx3 = tx2, ty3 = ty2 * cbp - tz2 * sbp, tz3 = tz2 * cbp + ty2 * sbp;
+      const tx4 = tx3 * cbr + ty3 * sbr, ty4 = ty3 * cbr - tx3 * sbr, tz4 = tz3;
+      const cx = x + (tx4 * ca + tz4 * sa) * sc;
+      const cyy = y + ty4 * sc;
+      const cz = z + (-tx4 * sa + tz4 * ca) * sc;
+
+      const xformAxis = (vx, vy, vz) => {
+        const x1 = vx * cr + vz * sr, y1 = vy, z1 = -vx * sr + vz * cr;
+        const x2 = x1, y2 = y1 * clp - z1 * slp, z2 = z1 * clp + y1 * slp;
+        const x3 = x2 * ctw + z2 * stw, y3 = y2, z3 = -x2 * stw + z2 * ctw;
+        const x4 = x3, y4 = y3 * cbp - z3 * sbp, z4 = z3 * cbp + y3 * sbp;
+        const x5 = x4 * cbr + y4 * sbr, y5 = y4 * cbr - x4 * sbr, z5 = z4;
+        return [x5 * ca + z5 * sa, y5, -x5 * sa + z5 * ca];
+      };
+      const ax = xformAxis(1, 0, 0), ay = xformAxis(0, 1, 0), az = xformAxis(0, 0, 1);
+      const ax0 = ax[0], ax1 = ax[1], ax2 = ax[2];
+      const ay0 = ay[0], ay1 = ay[1], ay2 = ay[2];
+      const az0 = az[0], az1 = az[1], az2 = az[2];
+
       const isDecal = (q.dc || 0) > 0;
       const oRad = Math.hypot(q.o[0], q.o[2]);
-      const ph = h + (q.r || 0), pc = Math.cos(ph), ps = Math.sin(ph), ms = (q.s || 1) * sc, mesh = q.m;
+      const ms = (q.s || 1) * sc, mesh = q.m;
       const mv = mesh.v;
       const wv = new Array(mv.length);
       for (let vi = 0; vi < mv.length; vi++) {
         const v = mv[vi];
-        wv[vi] = [cx + (v[0] * pc + v[2] * ps) * ms, cyy + v[1] * ms, cz + (-v[0] * ps + v[2] * pc) * ms];
+        wv[vi] = [
+          cx + (v[0] * ax0 + v[1] * ay0 + v[2] * az0) * ms,
+          cyy + (v[0] * ax1 + v[1] * ay1 + v[2] * az1) * ms,
+          cz + (v[0] * ax2 + v[1] * ay2 + v[2] * az2) * ms
+        ];
       }
       const col = tint && q.t ? tint : q.c;
       const mf = mesh.f;
       for (let fi = 0; fi < mf.length; fi++) {
         const f = mf[fi];
-        const n0 = f.n[0] * pc + f.n[2] * ps;
-        const n1 = f.n[1];
-        const n2 = -f.n[0] * ps + f.n[2] * pc;
-        // Отсекаем внутренние грани накладных деталей (глаза/блики/визоры), чтобы модель не просвечивала сзади
-        if (isDecal && oRad > 0.08 && (n0 * ox + n2 * oz < -0.08 * sc)) continue;
-        const fx_ = cx + (f.fc[0] * pc + f.fc[2] * ps) * ms;
-        const fy_ = cyy + f.fc[1] * ms;
-        const fz_ = cz + (-f.fc[0] * ps + f.fc[2] * pc) * ms;
+        // Отсекаем внутренние грани накладных деталей в локальных координатах до наклона тела
+        if (isDecal && oRad > 0.08) {
+          const nlx = f.n[0] * cr + f.n[2] * sr, nlz = -f.n[0] * sr + f.n[2] * cr;
+          if (nlx * q.o[0] + nlz * q.o[2] < -0.08) continue;
+        }
+        const n0 = f.n[0] * ax0 + f.n[1] * ay0 + f.n[2] * az0;
+        const n1 = f.n[0] * ax1 + f.n[1] * ay1 + f.n[2] * az1;
+        const n2 = f.n[0] * ax2 + f.n[1] * ay2 + f.n[2] * az2;
+        const fx_ = cx + (f.fc[0] * ax0 + f.fc[1] * ay0 + f.fc[2] * az0) * ms;
+        const fy_ = cyy + (f.fc[0] * ax1 + f.fc[1] * ay1 + f.fc[2] * az1) * ms;
+        const fz_ = cz + (f.fc[0] * ax2 + f.fc[1] * ay2 + f.fc[2] * az2) * ms;
         if (n0 * (cam.x - fx_) + n1 * (cam.y - fy_) + n2 * (cam.z - fz_) <= 0) continue;
         const fDepth = depthOf(fx_, fy_, fz_);
         faceScratch.push({
@@ -2427,9 +2818,9 @@
       if (needClip) {
         const poly = clipNear(o.idx.map(idx => o.wv[idx]));
         if (poly.length < 3) continue;
-        for (let k = 0; k < poly.length; k++) { const p = proj(...poly[k]); k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }
+        for (let k = 0; k < poly.length; k++) { const p = proj(poly[k][0], poly[k][1], poly[k][2]); k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }
       } else {
-        for (let k = 0; k < o.idx.length; k++) { const p = proj(...o.wv[o.idx[k]]); k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }
+        for (let k = 0; k < o.idx.length; k++) { const pt = o.wv[o.idx[k]]; const p = proj(pt[0], pt[1], pt[2]); k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); }
       }
       ctx.closePath();
       const s = o.shade;
@@ -2486,8 +2877,8 @@
   const BOT_RANGED_POOL = ['gun', 'bow', 'staff', 'disc', 'dyn'];
   const BOT_WEAPON_POOL = [...BOT_MELEE_POOL, ...BOT_RANGED_POOL];
   function makeBot(x, z, royal = false, temp = false) {
-    const hasW = Math.random() < 0.6;
-    const isRanged = Math.random() < 0.20;
+    const hasW = Math.random() < 0.8;
+    const isRanged = Math.random() < 0.28;
     const pool = isRanged ? BOT_RANGED_POOL : BOT_MELEE_POOL;
     const weapon = hasW ? pool[(Math.random() * pool.length) | 0] : null;
     const wObj = weapon ? WEAPONS[weapon] : null;
@@ -2496,7 +2887,7 @@
       hp: royal ? 120 : 100, max: royal ? 120 : 100,
       flash: 0, dead: false, respawn: 7.5, temp,
       heading: Math.random() * TAU,
-      atkCd: 0.45 + Math.random() * 0.55, wind: 0,
+      atkCd: 1.85 + Math.random() * 1.45, wind: 0,
       weapon, ammo: wObj && wObj.ammo ? wObj.ammo * 2 : 0,
       dodgeCd: 0, dodgeT: 0, dodgeDir: 1,
       flank: (Math.random() - 0.5) * 1.6,
@@ -2508,7 +2899,8 @@
       retreatT: 0,                      // таймер отступы при низком HP
       coverSeek: Math.random() < 0.3,   // склонность искать укрытие
       angryT: 0,                        // таймер яростного рывка
-      lastShotAt: 0                     // время последнего выстрела
+      lastShotAt: 0,                    // время последнего выстрела
+      walkPhase: Math.random() * TAU, walkSpd: 0, movePitch: 0, moveRoll: 0, strikeT: 0, strikeDur: 0.22
     };
   }
 
@@ -2532,7 +2924,7 @@
     if (window.ArenaBotAI && typeof window.ArenaBotAI.getDifficulty === 'function') {
       return window.ArenaBotAI.getDifficulty(save.botDiff || 'medium');
     }
-    return { id: 'medium', spdMult: 0.98, dmgMult: 1.0, cdMult: 1.05, dodgeChance: 0.58, dodgeCd: 1.45 };
+    return { id: 'medium', spdMult: 0.90, maxSpd: 5.55, dmgMult: 0.66, cdMult: 1.24, dodgeChance: 0.36, dodgeCd: 1.75 };
   }
 
   // ================= УМНЫЙ ИИ БОТОВ (подключается из /bot-ai.js + резервный встроенный режим) =================
@@ -2561,14 +2953,7 @@
     }
     // Компактный резервный фолбэк, если внешний скрипт недоступен
     const diff = getBotDiffCfg();
-    const hpFrac = b.hp / Math.max(1, b.max);
-    if (hpFrac < 0.3 && d < 10 && los) {
-      const retX = b.x - dx / d * 4.5, retZ = b.z - dz / d * 4.5;
-      if (!hitsSolid(retX, retZ, 0.5)) {
-        return { tx: retX, tz: retZ, aimX: player.x, aimZ: player.z, spdMult: diff.spdMult * 1.12, dmgMult: diff.dmgMult, cdMult: diff.cdMult, forceMove: true };
-      }
-    }
-    return null;
+    return { tx: player.x, tz: player.z, aimX: player.x, aimZ: player.z, spdMult: diff.spdMult, dmgMult: diff.dmgMult, cdMult: diff.cdMult, forceMove: true };
   }
 
   function calcWallMasks() {
@@ -2605,7 +2990,7 @@
         else if (ch === 'B') {
           const effDiff = diff >= 0 ? diff : 0;
           const B = BOSS[effDiff];
-          boss = { boss: true, x, z, hx: x, hz: z, hp: B.hp, max: B.hp, flash: 0, dead: false, heading: 0, atkCd: 1.5, wind: 0, act: '', t: 0, cdA: 2, sum: 10 };
+          boss = { boss: true, x, z, hx: x, hz: z, hp: B.hp, max: B.hp, flash: 0, dead: false, heading: 0, atkCd: 1.5, wind: 0, act: '', t: 0, cdA: 2, sum: 10, walkPhase: 0, walkSpd: 0, movePitch: 0, moveRoll: 0, strikeT: 0, strikeDur: 0.26 };
           bots.push(boss);
         }
         else if (ch === 'C') chests.push({ x, z, hp: 60, max: 60, flash: 0 });
@@ -2638,7 +3023,7 @@
     $('slots').appendChild(b);
     return b;
   });
-  function selectSlot(i) { if (state === 'play' && slots[i]) { sel = slots[i]; refreshHUD(); } }
+  function selectSlot(i) { if (state === 'play' && slots[i]) { sel = slots[i]; sfx.slot(); refreshHUD(); } }
   function refreshHUD() {
     if (!slots) return;
     slotBtns.forEach((b, i) => {
@@ -2679,13 +3064,42 @@
     if (chips !== lastChips) { lastChips = chips; $('chips').innerHTML = chips; refreshHUD(); }
   }
 
+  const keys = {};
+  const kd = (...n) => n.some(k => !!keys[k]);
+  let joyId = null, atkId = null, aimStart = null, lookId = null, lx = 0, ly = 0, lookMoved = false, pinchDist = 0, pointerLockBlocked = false;
+
+  function clearMovementKeys() {
+    for (const k in keys) keys[k] = false;
+    stick.x = 0; stick.y = 0;
+    const kn = $('knob');
+    if (kn) kn.style.transform = '';
+    joyId = null;
+  }
+
+  function clearAllInputs() {
+    clearMovementKeys();
+    atkHeld = false;
+    mAim = false;
+    aimDragged = false;
+    aimTurn = 0;
+    aimStart = null;
+    atkId = null;
+    lookId = null;
+    pinchDist = 0;
+    lastFpMx = null;
+    lastFpMy = null;
+    lastAimMx = null;
+    const ab = $('atk');
+    if (ab) ab.classList.remove('down');
+  }
+
   function resetRun() {
+    clearAllInputs();
     slots = [null, null, null]; ammoMap = {}; aimOn = false; sel = null; kills = 0; runCoins = 0; atkCd = 0; time = 0; speedT = 0; rageT = 0; hurtT = 0; shieldT = 0; magnetT = 0; spT = 0; laterQ = []; zones = []; beams = []; turrets = []; dashT = 0;
-    camShake = 0; fovKick = 0; hitMarkerT = 0; fireRetT = 0; dashCd = 0; dashDodgeT = 0; swingDir = 1; killStreak = 0; streakT = 0; fpSwayX = 0; fpSwayY = 0; lastBobHalf = 0;
+    camShake = 0; fovKick = 0; hitMarkerT = 0; fireRetT = 0; dashCd = 0; dashDodgeT = 0; swingDir = 1; killStreak = 0; streakT = 0; fpSwayX = 0; fpSwayY = 0; lastBobHalf = 0; spawnGraceT = 1.85;
     rings.length = muzzleFlashes.length = ambParticles.length = 0;
     lastHp = -1; lastImm = null; lastChips = '';
-    player.x = spawn[0]; player.z = spawn[1]; player.heading = 0; player.speed = 0; player.swing = null; MAXHP = darkMode ? 3 : (CHR().hp || 100); player.hp = MAXHP; sinceHit = 0;
-    stick.x = stick.y = 0; atkHeld = false;
+    player.x = spawn[0]; player.z = spawn[1]; player.heading = 0; player.speed = 0; player.bob = 0; player.pitch = 0; player.roll = 0; player.twist = 0; player.swing = null; MAXHP = darkMode ? 3 : (CHR().hp || 100); player.hp = MAXHP; sinceHit = 0;
     if ($('streakBanner')) $('streakBanner').classList.remove('show');
     if ($('buffVig')) $('buffVig').style.opacity = 0;
     for (let i = 0; i < 30; i++) {
@@ -2721,12 +3135,13 @@
     el.textContent = labels[Math.min(5, cnt)] || (`СЕРИЯ x${cnt}!`);
     el.classList.add('show');
     streakT = 2.0;
+    sfx.streak(cnt);
   }
   function doDodgeDash() {
     if (state !== 'play' || paused || dashCd > 0 || dashDodgeT > 0) return;
     let ix = stick.x, iz = -stick.y;
-    const kL = kd('a', 'KeyA'), kR = kd('d', 'KeyD'), kU = kd('w', 'KeyW'), kDn = kd('s', 'KeyS');
-    const aL = kd('arrowleft'), aR = kd('arrowright'), aU = kd('arrowup'), aDn = kd('arrowdown');
+    const kL = kd('KeyA'), kR = kd('KeyD'), kU = kd('KeyW'), kDn = kd('KeyS');
+    const aL = kd('ArrowLeft'), aR = kd('ArrowRight'), aU = kd('ArrowUp'), aDn = kd('ArrowDown');
     iz += ((kU || aU) ? 1 : 0) - ((kDn || aDn) ? 1 : 0);
     ix += (kR ? 1 : 0) - (kL ? 1 : 0) + (fpv ? 0 : ((aR ? 1 : 0) - (aL ? 1 : 0)));
     let dx = Math.sin(player.heading), dz = Math.cos(player.heading);
@@ -2776,19 +3191,19 @@
   let showScreenFn = null;
   function die() {
     $('deadEmoji').textContent = '💀'; $('deadTitle').textContent = 'Ты погиб';
-    state = 'dead'; atkHeld = false; stick.x = stick.y = 0; sfx.die(); vibrate(250);
+    state = 'dead'; clearAllInputs(); sfx.die(); vibrate(250);
     $('deadStats').innerHTML = `Убито: <b>${kills}</b><br>Монет за забег: <b>${runCoins} 🪙</b>`;
     setTimeout(() => { if (state === 'dead' && showScreenFn) showScreenFn('sDead'); }, 450);
   }
   function winDark() {
-    state = 'dead'; atkHeld = false; stick.x = stick.y = 0; sfx.pick();
+    state = 'dead'; clearAllInputs(); sfx.win();
     const c = Math.round(40 * (CHR().coinm || 1)); save.coins += c; persist();
     $('deadEmoji').textContent = '🚪'; $('deadTitle').textContent = 'Ты выбрался!';
     $('deadStats').innerHTML = `Убито: <b>${kills}</b><br>Награда: <b>${c} 🪙</b>`;
     setTimeout(() => { if (state === 'dead' && showScreenFn) showScreenFn('sDead'); }, 700);
   }
   function winGame() {
-    state = 'dead'; atkHeld = false; stick.x = stick.y = 0; sfx.pick();
+    state = 'dead'; clearAllInputs(); sfx.win();
     const c = BOSS[bossDiff].coins; save.coins += c; persist();
     $('deadEmoji').textContent = '🏆'; $('deadTitle').textContent = 'Победа!';
     $('deadStats').innerHTML = `Босс (${BOSS[bossDiff].name}) повержен!<br>Награда: <b>${c} 🪙</b>`;
@@ -2798,7 +3213,7 @@
   function hurtPlayer(d) {
     if (state !== 'play' || save.immortal) return;
     if (dashDodgeT > 0.03) { addText(player.x, 2.2, player.z, 'УКЛОНЕНИЕ', '#7bdff2'); return; }
-    if (shieldT > 0) { addText(player.x, 2.3, player.z, 'БЛОК', '#7bdff2'); sfx.empty(); return; }
+    if (shieldT > 0) { addText(player.x, 2.3, player.z, 'БЛОК', '#7bdff2'); sfx.block(); return; }
     if (darkMode) d = 1;
     if (!darkMode) d = Math.max(1, Math.round(d * (CHR().armor || 1)));
     sinceHit = 0; player.hp -= d; hurtT = 0.25; addShake(0.65); sfx.hurt(); vibrate(90);
@@ -2811,7 +3226,8 @@
     let isCrit = false;
     if (Math.random() < (CHR().crit || 0)) { dmg *= 2; isCrit = true; addText(b.x, 2.4, b.z, 'КРИТ!', '#ff9f43'); }
     dmg = Math.round(dmg);
-    b.hp -= dmg; b.flash = 0.14; b.wind = 0;
+    b.hp -= dmg; b.flash = 0.14;
+    b.alertT = Math.max(b.alertT || 0, 9.0); b.lastPx = player.x; b.lastPz = player.z;
     const isHeavy = dmg >= 45 || sel === 'hammer' || sel === 'axe';
     sfx.hit(isHeavy, isCrit);
     triggerHitMarker(isCrit);
@@ -2978,7 +3394,7 @@
       if (d > 2.4) moveEnt(b, (dx / d * B.spd - dz / d * strafeS) * dt, (dz / d * B.spd + dx / d * strafeS) * dt, 1.0);
       else moveEnt(b, (-dz / d * strafeS) * dt, (dx / d * strafeS) * dt, 1.0);
       b.cdA -= dt;
-      if (b.cdA <= 0) { const r = Math.random(); b.act = d < 5 && r < 0.6 ? 'slam' : (r < 0.55 ? 'volley' : 'dash'); b.t = b.act === 'slam' ? 0.9 : b.act === 'volley' ? 0.5 : 0.6; b.dd = [dx / d, dz / d]; b.stage = 0; b.wind = 1; }
+      if (b.cdA <= 0) { const r = Math.random(); b.act = d < 5 && r < 0.6 ? 'slam' : (r < 0.55 ? 'volley' : 'dash'); b.t = b.act === 'slam' ? 0.9 : b.act === 'volley' ? 0.5 : 0.6; b.dd = [dx / d, dz / d]; b.stage = 0; b.wind = 1; sfx.bossWarn(b.act); }
       if (bossDiff === 2) { b.sum -= dt; if (b.sum <= 0) { b.sum = 14; for (let k = 0; k < 2; k++) bots.push(makeBot(b.x + (k ? 2.5 : -2.5), b.z, false, true)); } }
       return;
     }
@@ -2986,11 +3402,11 @@
     if (b.act === 'slam' && b.t <= 0) {
       pushFx({ x: b.x, z: b.z, h: 0, range: 3.4, arc: TAU, t: 0, dur: 0.32, color: '255,80,80' }); addRing(b.x, b.z, 3.6, '255,95,70', 0.36); addShake(0.62); sfx.explode();
       if (d < 3.8) hurtPlayer(B.slam);
-      b.act = ''; b.cdA = B.cd; b.wind = 0;
+      b.act = ''; b.cdA = B.cd; b.wind = 0; b.strikeT = 0.28; b.strikeDur = 0.28;
     } else if (b.act === 'volley' && b.t <= 0) {
       const off = Math.random() * TAU;
       for (let i = 0; i < B.n; i++) { const a = off + i / B.n * TAU; eb.push({ x: b.x, z: b.z, dx: Math.sin(a), dz: Math.cos(a), sp: 8, dmg: B.shot, life: 3 }); }
-      sfx.shot(); b.act = ''; b.cdA = B.cd; b.wind = 0;
+      sfx.shot(); b.act = ''; b.cdA = B.cd; b.wind = 0; b.strikeT = 0.22; b.strikeDur = 0.22;
     } else if (b.act === 'dash') {
       if (b.stage === 0) { if (b.t <= 0) { b.stage = 1; b.t = 0.5; b.hitD = false; } }
       else {
@@ -3071,6 +3487,14 @@
       }
       sendWsAction('hit');
     }
+    const hearR = darkMode ? 12 : (w.kind === 'proj' ? 24 : 14);
+    for (let bi = 0; bi < bots.length; bi++) {
+      const b = bots[bi];
+      if (!b.dead && !b.boss && Math.hypot(b.x - player.x, b.z - player.z) < hearR) {
+        b.alertT = Math.max(b.alertT || 0, 5.5);
+        b.lastPx = player.x; b.lastPz = player.z;
+      }
+    }
     atkCd = w.cd;
   }
 
@@ -3135,11 +3559,11 @@
     return true;
   }
 
-  const keys = {};
-  const kd = (...n) => n.some(k => keys[k]);
-
   function update(dt) {
     time += dt;
+    if (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+      clearAllInputs();
+    }
     const prevPx = player.x, prevPz = player.z;
     if (atkCd > 0) atkCd -= dt;
     if (camShake > 0) camShake = Math.max(0, camShake - dt * 2.8);
@@ -3147,6 +3571,7 @@
     if (hitMarkerT > 0) hitMarkerT = Math.max(0, hitMarkerT - dt);
     if (fireRetT > 0) fireRetT = Math.max(0, fireRetT - dt);
     if (dashCd > 0) dashCd = Math.max(0, dashCd - dt);
+    if (spawnGraceT > 0) spawnGraceT = Math.max(0, spawnGraceT - dt);
     if (streakT > 0) {
       streakT -= dt;
       if (streakT <= 0 && $('streakBanner')) $('streakBanner').classList.remove('show');
@@ -3171,8 +3596,8 @@
     }
 
     let ix = stick.x, iz = -stick.y;
-    const kL = kd('a', 'KeyA'), kR = kd('d', 'KeyD'), kU = kd('w', 'KeyW'), kDn = kd('s', 'KeyS');
-    const aL = kd('arrowleft'), aR = kd('arrowright'), aU = kd('arrowup'), aDn = kd('arrowdown');
+    const kL = kd('KeyA'), kR = kd('KeyD'), kU = kd('KeyW'), kDn = kd('KeyS');
+    const aL = kd('ArrowLeft'), aR = kd('ArrowRight'), aU = kd('ArrowUp'), aDn = kd('ArrowDown');
     let turnK = 0;
     iz += ((kU || aU) ? 1 : 0) - ((kDn || aDn) ? 1 : 0);
     if (fpv && isDesk()) { ix += (kR ? 1 : 0) - (kL ? 1 : 0); turnK = (aR ? 1 : 0) - (aL ? 1 : 0); }
@@ -3204,13 +3629,16 @@
       while (diff < -PI) diff += TAU;
       if (!aimDragged && !fpv && !isDesk()) player.heading += diff * Math.min(1, 12 * dt);
       player.speed += (m - player.speed) * Math.min(1, 10 * dt);
-      player.bob += dt * 14 * m;
+      player.bob += dt * 13 * m;
       const curHalf = Math.floor(player.bob / PI);
       if (curHalf !== lastBobHalf) {
         lastBobHalf = curHalf;
         sfx.step();
       }
-    } else player.speed += (0 - player.speed) * Math.min(1, 10 * dt);
+    } else {
+      player.speed += (0 - player.speed) * Math.min(1, 10 * dt);
+      if (player.speed < 0.02) player.speed = 0;
+    }
 
     if (isDesk() && !fpv && !aimDragged) {
       const gp = groundAt(mx, my);
@@ -3261,19 +3689,19 @@
         case 'coin': addCoins(10, p.x, p.z); break;
         case 'ammo':
           for (const k of slots) if (k && WEAPONS[k].ammo) ammoMap[k] = Math.min(WEAPONS[k].ammo * 2, (ammoMap[k] || 0) + Math.ceil(WEAPONS[k].ammo / 2));
-          sfx.pick(); addText(p.x, 1.6, p.z, '+патроны', '#ffd166'); break;
+          sfx.pick('ammo'); addText(p.x, 1.6, p.z, '+патроны', '#ffd166'); break;
         case 'heal':
           if (player.hp >= MAXHP) { ok = false; break; }
-          const hv = darkMode ? 1 : 40; player.hp = Math.min(MAXHP, player.hp + hv); sfx.pick(); addText(p.x, 1.6, p.z, '+' + hv + ' HP', '#ff8fa3'); break;
-        case 'shield': shieldT = 8; sfx.pick(); addText(p.x, 1.8, p.z, 'ЩИТ 8с!', '#7bdff2'); break;
-        case 'magnet': magnetT = 10; sfx.pick(); addText(p.x, 1.8, p.z, 'МАГНИТ!', '#ff9f1c'); break;
+          const hv = darkMode ? 1 : 40; player.hp = Math.min(MAXHP, player.hp + hv); sfx.pick('heal'); addText(p.x, 1.6, p.z, '+' + hv + ' HP', '#ff8fa3'); break;
+        case 'shield': shieldT = 8; sfx.pick('shield'); addText(p.x, 1.8, p.z, 'ЩИТ 8с!', '#7bdff2'); break;
+        case 'magnet': magnetT = 10; sfx.pick('magnet'); addText(p.x, 1.8, p.z, 'МАГНИТ!', '#ff9f1c'); break;
         case 'gem': addCoins(50, p.x, p.z); break;
         case 'token': save.tokens++; persist(); sfx.buy(); addText(p.x, 2.0, p.z, 'ТОКЕН!', '#ffd166'); refreshHUD(); break;
         case 'exit': winDark(); break;
-        case 'energy': speedT = 8; sfx.pick(); addText(p.x, 1.8, p.z, 'УСКОРЕНИЕ!', '#7bdff2'); break;
-        case 'rage': rageT = 10; sfx.pick(); addText(p.x, 1.8, p.z, 'ЯРОСТЬ x2 урон!', '#ff9f43'); break;
+        case 'energy': speedT = 8; sfx.pick('energy'); addText(p.x, 1.8, p.z, 'УСКОРЕНИЕ!', '#7bdff2'); break;
+        case 'rage': rageT = 10; sfx.pick('rage'); addText(p.x, 1.8, p.z, 'ЯРОСТЬ x2 урон!', '#ff9f43'); break;
         default:
-          giveWeapon(p.type); sfx.pick();
+          giveWeapon(p.type); sfx.pick('weapon');
           addText(p.x, 1.8, p.z, WEAPONS[p.type].name + '!', '#7bdff2');
       }
       if (!ok) continue;
@@ -3285,8 +3713,28 @@
     playerVx = (player.x - prevPx) * invDt;
     playerVz = (player.z - prevPz) * invDt;
 
+    // Динамичный наклон и скручивание корпуса игрока от движения, рывков и удара
+    const pFx = Math.sin(player.heading), pFz = Math.cos(player.heading);
+    const pRx = Math.cos(player.heading), pRz = -Math.sin(player.heading);
+    const pFwdV = playerVx * pFx + playerVz * pFz;
+    const pRightV = playerVx * pRx + playerVz * pRz;
+    let pAtkAmt = 0, pAtkTwist = 0;
+    if (player.swing) {
+      const st = clamp(player.swing.t / Math.max(0.01, player.swing.dur), 0, 1);
+      const sd = player.swing.dir || 1;
+      pAtkAmt = st < 0.25 ? -(st / 0.25) * 0.45 : Math.sin(((st - 0.25) / 0.75) * PI) * 1.0;
+      pAtkTwist = pAtkAmt * 0.28 * sd;
+    }
+    const pTargetPitch = clamp(pFwdV / 7.5, -0.85, 1.25) * 0.24 + (dashT > 0 ? 0.3 : 0) + Math.max(0, pAtkAmt) * 0.1;
+    const pTargetRoll = clamp(pRightV / 7.5, -1.15, 1.15) * 0.23;
+    const pTargetTwist = Math.sin(player.bob) * 0.14 * player.speed + pAtkTwist;
+    player.pitch += (pTargetPitch - player.pitch) * Math.min(1, 14 * dt);
+    player.roll += (pTargetRoll - player.roll) * Math.min(1, 14 * dt);
+    player.twist += (pTargetTwist - player.twist) * Math.min(1, 16 * dt);
+
     const botDiffCfg = getBotDiffCfg();
-    const aiActiveRadius = darkMode ? 12.5 : 22.0;
+    const maxBotSpd = botDiffCfg.maxSpd || 5.55;
+    const aiActiveRadius = darkMode ? 13.0 : (botDiffCfg.id === 'pro' ? 22.0 : (botDiffCfg.id === 'hard' ? 20.0 : 19.0));
     for (let bi = 0; bi < bots.length; bi++) {
       const b = bots[bi];
       if (b.dead) {
@@ -3294,15 +3742,18 @@
         b.respawn -= dt;
         if (b.respawn <= 0) {
           b.dead = false; b.hp = b.max; b.x = b.hx; b.z = b.hz; b.wind = 0; b.aiInit = false; b.aiPath = null;
-          const rIsRanged = Math.random() < 0.24;
+          b.walkSpd = 0; b.movePitch = 0; b.moveRoll = 0; b.strikeT = 0; b.atkCd = 0.75 + Math.random() * 0.45;
+          const rIsRanged = Math.random() < 0.28;
           const rPool = rIsRanged ? BOT_RANGED_POOL : BOT_MELEE_POOL;
-          b.weapon = Math.random() < 0.65 ? rPool[(Math.random() * rPool.length) | 0] : null;
+          b.weapon = Math.random() < 0.8 ? rPool[(Math.random() * rPool.length) | 0] : null;
           addSparks(b.x, 0.6, b.z, '#8be08a', 7);
         }
         continue;
       }
+      b._px = b.x; b._pz = b.z;
       if (b.flash > 0) b.flash -= dt;
       if (b.atkCd > 0) b.atkCd -= dt;
+      if (b.strikeT > 0) b.strikeT = Math.max(0, b.strikeT - dt);
       if (b.boss) { updateBoss(b, dt); continue; }
       if (b.stun > 0) { b.stun -= dt; continue; }
       if (b.hyp > 0) {
@@ -3313,7 +3764,7 @@
       }
 
       const dx = player.x - b.x, dz = player.z - b.z, d = Math.hypot(dx, dz) || 0.001;
-      if (d > aiActiveRadius + 9 && (b.alertT || 0) <= 0 && b.wind <= 0) continue;
+      if (d > aiActiveRadius + 8 && (b.alertT || 0) <= 0 && b.wind <= 0) continue;
 
       b.strafeT -= dt;
       if (b.strafeT <= 0) { b.strafeDir *= -1; b.strafeT = 0.8 + Math.random() * 1.2; }
@@ -3321,17 +3772,27 @@
       if (b.rageBot > 0) b.rageBot -= dt;
       if (b.fastBot > 0) b.fastBot -= dt;
 
+      const maxAllowedSpd = b.fastBot > 0
+        ? (botDiffCfg.id === 'pro' ? maxBotSpd * 1.07 : Math.min(6.92, maxBotSpd * 1.12))
+        : maxBotSpd;
+
       const wObj = b.weapon ? WEAPONS[b.weapon] : null;
       const isRanged = !!(wObj && wObj.kind === 'proj');
 
       const los = d < aiActiveRadius ? checkBotLos(b, dx, dz, d, dt) : false;
-      if (los) { b.lastPx = player.x; b.lastPz = player.z; b.alertT = 6.5; }
+      if (los) { b.lastPx = player.x; b.lastPz = player.z; b.alertT = 6.0; }
       else if (b.alertT > 0) b.alertT -= dt;
 
+      let botMovedThisTick = false;
       if (b.dodgeT > 0) {
         b.dodgeT -= dt;
-        const perpX = -dz / d * b.dodgeDir, perpZ = dx / d * b.dodgeDir;
-        moveEnt(b, perpX * 5.6 * dt, perpZ * 5.6 * dt, 0.55);
+        const fwdBias = isRanged ? 0.15 : 0.62;
+        const rawPx = -dz / d * b.dodgeDir * 0.85 + (dx / d) * fwdBias;
+        const rawPz = dx / d * b.dodgeDir * 0.85 + (dz / d) * fwdBias;
+        const pLen = Math.hypot(rawPx, rawPz) || 1;
+        const dSpd = Math.min(maxAllowedSpd, 5.8 * (botDiffCfg.spdMult || 1));
+        moveEnt(b, (rawPx / pLen) * dSpd * dt, (rawPz / pLen) * dSpd * dt, 0.55);
+        botMovedThisTick = true;
       } else if (b.dodgeCd <= 0 && b.wind <= 0 && d < 13) {
         for (let i = 0; i < bullets.length; i++) {
           const bul = bullets[i];
@@ -3340,7 +3801,7 @@
           if (projD > 0 && projD < 8.5) {
             const perp = Math.abs(bdx * bul.dir[1] - bdz * bul.dir[0]);
             if (perp < 1.35 && Math.random() < (botDiffCfg.dodgeChance ?? 0.58)) {
-              b.dodgeT = 0.22; b.dodgeCd = botDiffCfg.dodgeCd || 1.45;
+              b.dodgeT = 0.2; b.dodgeCd = botDiffCfg.dodgeCd || 1.45;
               b.dodgeDir = ((bdx * bul.dir[1] - bdz * bul.dir[0]) >= 0 ? -1 : 1);
               break;
             }
@@ -3367,31 +3828,33 @@
           const px2 = b.x + Math.sin(a) * 1.6, pz2 = b.z + Math.cos(a) * 1.6;
           if (!hitsSolid(px1, pz1, 0.5) && !hitsSolid(px2, pz2, 0.44)) { bestAng = a; break; }
         }
+        const moveSpd = Math.min(maxAllowedSpd, spd);
         const ox = b.x, oz = b.z;
-        moveEnt(b, Math.sin(bestAng) * spd * dt, Math.cos(bestAng) * spd * dt, 0.55);
-        if (Math.hypot(b.x - ox, b.z - oz) < spd * dt * 0.25) {
+        moveEnt(b, Math.sin(bestAng) * moveSpd * dt, Math.cos(bestAng) * moveSpd * dt, 0.55);
+        botMovedThisTick = true;
+        if (Math.hypot(b.x - ox, b.z - oz) < moveSpd * dt * 0.25) {
           b.stuckT = (b.stuckT || 0) + dt;
           if (b.stuckT > 0.3) { b.strafeDir *= -1; b.stuckT = 0; }
         } else b.stuckT = 0;
         return bestAng;
       };
 
-      let lootTgt = null, lootBest = b.hp < b.max * 0.65 ? 10.5 : 5.5;
+      let lootTgt = null, lootBest = 4.2;
       for (let i = 0; i < pickups.length; i++) {
         const p = pickups[i];
         if (p.taken) continue;
         const isWeaponPick = !!WEAPONS[p.type];
         const isBuffPick = p.type === 'heal' || p.type === 'rage' || p.type === 'shield' || p.type === 'energy' || p.type === 'ammo';
         if (!isWeaponPick && !isBuffPick) continue;
-        if (p.type === 'heal' && b.hp >= b.max * 0.85) continue;
-        if (isWeaponPick && b.weapon && Math.random() < 0.5) continue;
+        if (p.type === 'heal' && b.hp >= b.max * 0.7) continue;
+        if (isWeaponPick && b.weapon) continue;
         const pd = Math.hypot(p.x - b.x, p.z - b.z);
         if (pd < lootBest) { lootBest = pd; lootTgt = p; }
       }
-      if (lootTgt && (d > 3.8 || b.hp < b.max * 0.45 || !b.weapon)) {
-        const ang = steerMove(lootTgt.x, lootTgt.z, 3.35 * (botDiffCfg.spdMult || 1));
+      if (lootTgt && (!los || d > 7.5 || (!b.weapon && lootBest < 3.6 && d > 4.6))) {
+        const ang = steerMove(lootTgt.x, lootTgt.z, Math.min(maxAllowedSpd, 4.4 * (botDiffCfg.spdMult || 1)));
         let diff = ang - b.heading; while (diff > PI) diff -= TAU; while (diff < -PI) diff += TAU;
-        b.heading += diff * Math.min(1, 9 * dt);
+        b.heading += diff * Math.min(1, 10 * dt);
         if (lootBest < 1.15) {
           if (WEAPONS[lootTgt.type]) {
             b.weapon = lootTgt.type;
@@ -3405,17 +3868,17 @@
         continue;
       }
 
-      if (chests.length && b.wind <= 0 && (!los || d > 5.5 || !b.weapon)) {
+      if (chests.length && b.wind <= 0 && !los && (b.alertT || 0) <= 0 && d > 9.5) {
         if (!b.chestTgt || !chests.includes(b.chestTgt) || b.chestStk > 1.3) {
-          const nearC = chests.filter(c => Math.hypot(c.x - b.x, c.z - b.z) < 16).sort((p, q) => Math.hypot(p.x - b.x, p.z - b.z) - Math.hypot(q.x - b.x, q.z - b.z));
-          b.chestTgt = nearC.length ? nearC[0] : (curMap.royal ? chests[(Math.random() * chests.length) | 0] : null);
+          const nearC = chests.filter(c => Math.hypot(c.x - b.x, c.z - b.z) < 10).sort((p, q) => Math.hypot(p.x - b.x, p.z - b.z) - Math.hypot(q.x - b.x, q.z - b.z));
+          b.chestTgt = nearC.length ? nearC[0] : null;
           b.chestStk = 0;
         }
         const c = b.chestTgt;
         if (c) {
           const cd = Math.hypot(c.x - b.x, c.z - b.z);
-          if (cd < 22) {
-            const ang = cd > 1.85 ? steerMove(c.x, c.z, 3.0) : Math.atan2(c.x - b.x, c.z - b.z);
+          if (cd < 10) {
+            const ang = cd > 1.85 ? steerMove(c.x, c.z, 3.2) : Math.atan2(c.x - b.x, c.z - b.z);
             let diff = ang - b.heading; while (diff > PI) diff -= TAU; while (diff < -PI) diff += TAU;
             b.heading += diff * Math.min(1, 8 * dt);
             if (cd <= 1.85 && b.atkCd <= 0) {
@@ -3430,6 +3893,7 @@
         }
       }
 
+      const wasWinding = b.wind > 0;
       const active = los || ((b.alertT || 0) > 0);
       if (active) {
         const aiCmd = smartBotAI(b, dt, player, dx, dz, d, los, aiActiveRadius, wObj, isRanged);
@@ -3444,6 +3908,7 @@
         let holdFire = false;
         let dmgMult = botDiffCfg.dmgMult || 1.0;
         let cdMult = botDiffCfg.cdMult || 1.0;
+        let projMult = botDiffCfg.projMult || 0.78;
 
         if (aiCmd) {
           aiMove = true;
@@ -3455,6 +3920,7 @@
           holdFire = !!aiCmd.holdFire;
           dmgMult = aiCmd.dmgMult || dmgMult;
           cdMult = aiCmd.cdMult || cdMult;
+          projMult = aiCmd.projMult || projMult;
         }
 
         const lookX = los ? aimX : moveTx;
@@ -3465,53 +3931,47 @@
         while (hDiff < -PI) hDiff += TAU;
         b.heading += hDiff * Math.min(1, (isRanged ? 13.5 : 12.0) * dt);
 
-        if (b.wind <= 0 && b.dodgeT <= 0) {
-          const baseSpd = (b.fastBot > 0 ? 4.4 : 3.65) * (b.hp < b.max * 0.35 ? 1.1 : 1.0) * aiSpd;
+        if (!botMovedThisTick && b.wind <= 0 && b.dodgeT <= 0) {
+          const baseSpd = Math.min(maxAllowedSpd, (b.fastBot > 0 ? 5.25 : 4.75) * aiSpd);
           if (aiMove && aiCmd.forceMove) {
             steerMove(moveTx, moveTz, baseSpd);
-          } else if (b.hp < b.max * 0.25 && d < 6.5 && los) {
-            const retX = b.x - dx / d * 4.5 - dz / d * b.strafeDir * 2.5;
-            const retZ = b.z - dz / d * 4.5 + dx / d * b.strafeDir * 2.5;
-            steerMove(retX, retZ, baseSpd * 1.12);
           } else if (!los) {
-            const flankAngle = Math.atan2(tdx, tdz) + b.strafeDir * 0.65;
+            const flankAngle = Math.atan2(tdx, tdz) + b.strafeDir * 0.55;
             const wpX = b.x + Math.sin(flankAngle) * 3.5;
             const wpZ = b.z + Math.cos(flankAngle) * 3.5;
-            steerMove(td < 2.2 ? tx : wpX, td < 2.2 ? tz : wpZ, baseSpd * 1.05);
+            steerMove(td < 2.2 ? tx : wpX, td < 2.2 ? tz : wpZ, Math.min(maxAllowedSpd, baseSpd * 1.05));
           } else if (isRanged) {
             const strafeX = -dz / d * b.strafeDir * 2.6, strafeZ = dx / d * b.strafeDir * 2.6;
-            if (d < 4.8) steerMove(b.x - dx / d * 3.2 + strafeX, b.z - dz / d * 3.2 + strafeZ, baseSpd);
+            if (d < 4.5) steerMove(b.x - dx / d * 2.0 + strafeX, b.z - dz / d * 2.0 + strafeZ, baseSpd);
             else if (d > Math.min(11.5, wObj.range * 0.85)) steerMove(tx + strafeX * 0.5, tz + strafeZ * 0.5, baseSpd);
-            else steerMove(b.x + strafeX, b.z + strafeZ, baseSpd * 1.02);
-          } else if (d > 2.45) {
-            const side = Math.min(2.4, d * 0.42) * b.strafeDir;
-            steerMove(tx - dz / d * side, tz + dx / d * side, baseSpd * 1.04);
+            else steerMove(b.x + strafeX, b.z + strafeZ, Math.min(maxAllowedSpd, baseSpd * 1.02));
           } else {
-            const strafeX = -dz / d * b.strafeDir * 2.2, strafeZ = dx / d * b.strafeDir * 2.2;
-            steerMove(player.x + strafeX * 0.72, player.z + strafeZ * 0.72, baseSpd);
+            steerMove(tx, tz, Math.min(maxAllowedSpd, baseSpd * 1.08));
           }
         }
 
-        if (los && !holdFire && b.atkCd <= 0 && b.wind <= 0) {
-          if (isRanged && d >= 1.8 && d <= Math.min(14.5, wObj.range)) {
+        if (spawnGraceT <= 0 && los && !holdFire && b.atkCd <= 0 && b.wind <= 0) {
+          if (isRanged && d >= 1.5 && d <= Math.min(15.5, wObj.range)) {
             const adx = aimX - b.x, adz = aimZ - b.z, ad = Math.hypot(adx, adz) || 1;
             b.heading = Math.atan2(adx, adz);
+            const rawProjDmg = Math.min(26, wObj.dmg);
             eb.push({
               x: b.x + adx / ad * 0.85,
               z: b.z + adz / ad * 0.85,
               dx: adx / ad,
               dz: adz / ad,
-              sp: Math.min(19, wObj.speed * 0.65),
-              dmg: darkMode ? 1 : Math.max(4, Math.round(wObj.dmg * 0.58 * dmgMult)),
+              sp: Math.min(24, wObj.speed * projMult),
+              dmg: darkMode ? 1 : Math.max(4, Math.round(rawProjDmg * 0.42 * dmgMult)),
               life: 2.3
             });
-            b.atkCd = Math.max(0.45, wObj.cd * 1.2 * cdMult);
-            b.wind = 0.14;
+            b.atkCd = Math.max(0.55, wObj.cd * 1.28 * cdMult);
+            b.wind = 0.08;
+            b.strikeT = 0.16; b.strikeDur = 0.16;
             addMuzzle(b.x + adx / ad * 0.9, 0.78, b.z + adz / ad * 0.9, b.weapon === 'staff' ? '#d39bff' : '#ffe27a');
             sfx.shot(b.weapon);
-          } else if (d < (wObj ? wObj.range * 0.92 : 2.15)) {
-            b.wind = 0.22;
-            b.atkCd = Math.max(0.4, (wObj ? wObj.cd * 1.05 : 0.78) * cdMult);
+          } else if (!isRanged && d < (wObj ? Math.max(2.35, wObj.range * 1.02) : 2.35)) {
+            b.wind = clamp(0.26 * cdMult, 0.18, 0.30);
+            b.atkCd = Math.max(0.58, (wObj ? wObj.cd * 1.15 : 0.82) * cdMult);
             b.lunge = [dx / d, dz / d];
             b.pendingDmgMult = dmgMult;
           }
@@ -3532,13 +3992,41 @@
 
       if (b.wind > 0) {
         b.wind -= dt;
-        if (b.lunge && b.wind < 0.14) moveEnt(b, b.lunge[0] * 5.2 * dt, b.lunge[1] * 5.2 * dt, 0.55);
-        const reach = wObj && wObj.kind === 'melee' ? wObj.range * 0.9 + 0.3 : 2.25;
-        if (b.wind <= 0 && !isRanged && d < reach && los) {
-          const rawDmg = wObj ? wObj.dmg * 0.55 : 13;
-          hurtPlayer(Math.max(6, Math.round(rawDmg * (b.rageBot > 0 ? 1.4 : 1) * (b.pendingDmgMult || botDiffCfg.dmgMult || 1))));
+        if (!botMovedThisTick && wasWinding && !isRanged && d > 0.95) {
+          const lungeSpd = Math.min(maxAllowedSpd, 6.2 * (botDiffCfg.spdMult || 1));
+          moveEnt(b, (dx / d) * lungeSpd * dt, (dz / d) * lungeSpd * dt, 0.55);
+        }
+        const reach = wObj && wObj.kind === 'melee' ? Math.max(2.35, wObj.range * 0.98 + 0.45) : 2.35;
+        if (b.wind <= 0 && !isRanged) {
+          b.strikeT = 0.22; b.strikeDur = 0.22;
+          if (d < reach && los) {
+            const rawDmg = wObj ? Math.min(15, wObj.dmg * 0.42) : 10;
+            hurtPlayer(Math.max(5, Math.round(rawDmg * (b.rageBot > 0 ? 1.3 : 1) * (b.pendingDmgMult || botDiffCfg.dmgMult || 1))));
+          }
         }
       }
+    }
+
+    // Обновление анимации ходьбы, наклона и замаха всех активных ботов и босса
+    for (let bi = 0; bi < bots.length; bi++) {
+      const b = bots[bi];
+      if (b.dead) continue;
+      const bvx = (b.x - (b._px ?? b.x)) * invDt;
+      const bvz = (b.z - (b._pz ?? b.z)) * invDt;
+      const realSpd = Math.hypot(bvx, bvz);
+      const normSpd = clamp(realSpd / (b.boss ? 3.1 : 4.6), 0, 1.25);
+      b.walkSpd = (b.walkSpd || 0) + (normSpd - (b.walkSpd || 0)) * Math.min(1, 12 * dt);
+      b.walkPhase = (b.walkPhase || 0) + dt * (11.5 * b.walkSpd);
+      const bFx = Math.sin(b.heading), bFz = Math.cos(b.heading);
+      const bRx = Math.cos(b.heading), bRz = -Math.sin(b.heading);
+      const fwdV = bvx * bFx + bvz * bFz;
+      const rightV = bvx * bRx + bvz * bRz;
+      let tPitch = clamp(fwdV / 4.8, -0.75, 1.25) * (b.boss ? 0.18 : 0.24) + (b.dodgeT > 0 ? 0.14 : 0);
+      if (b.act === 'dash' && b.stage === 1) tPitch += 0.24;
+      let tRoll = clamp(rightV / 4.8, -1.15, 1.15) * (b.boss ? 0.16 : 0.22);
+      if (b.stun > 0) { tRoll = Math.sin(time * 10 + b.x) * 0.16; tPitch = -0.1; }
+      b.movePitch = (b.movePitch || 0) + (tPitch - (b.movePitch || 0)) * Math.min(1, 13 * dt);
+      b.moveRoll = (b.moveRoll || 0) + (tRoll - (b.moveRoll || 0)) * Math.min(1, 13 * dt);
     }
 
     updateBullets(dt);
@@ -3578,6 +4066,7 @@
         return;
       }
       if (rp.flash > 0) rp.flash = Math.max(0, rp.flash - dt);
+      const prevRx = rp.x, prevRz = rp.z;
       const lead = Math.min(0.08, Math.max(0, time - (rp.lastPacketAt || rp.lastSeen)));
       const tx = (rp.targetX ?? rp.x) + (rp.vx || 0) * lead;
       const ty = rp.targetY ?? rp.y ?? 0.5;
@@ -3590,6 +4079,14 @@
       while (dRot < -PI) dRot += TAU;
       rp.rot = (rp.rot ?? 0) + dRot * rotAlpha;
       rp.heading = rp.rot;
+      const rvx = (rp.x - prevRx) * invDt, rvz = (rp.z - prevRz) * invDt;
+      const rSpd = clamp(Math.hypot(rvx, rvz) / 6.5, 0, 1.2);
+      rp.walkSpd = (rp.walkSpd || 0) + (rSpd - (rp.walkSpd || 0)) * Math.min(1, 12 * dt);
+      rp.walkPhase = (rp.walkPhase || 0) + dt * (12.5 * rp.walkSpd);
+      const rFx = Math.sin(rp.heading), rFz = Math.cos(rp.heading);
+      const rRx = Math.cos(rp.heading), rRz = -Math.sin(rp.heading);
+      rp.movePitch = (rp.movePitch || 0) + (clamp((rvx * rFx + rvz * rFz) / 7, -0.8, 1.2) * 0.22 - (rp.movePitch || 0)) * Math.min(1, 12 * dt);
+      rp.moveRoll = (rp.moveRoll || 0) + (clamp((rvx * rRx + rvz * rRz) / 7, -1, 1) * 0.2 - (rp.moveRoll || 0)) * Math.min(1, 12 * dt);
     });
 
     updateCenterAimAndFirstPersonCamera(dt);
@@ -3817,7 +4314,8 @@
           const col = ch === '=' ? curMap.pathCol : curMap.floorAlt;
           if (!col) continue;
           const cx = (j - (gridW - 1) / 2) * 2;
-          if (depthOf(cx, 0, cz) < (fpv ? -1.2 : -1.0)) continue;
+          const tileDepth = depthOf(cx, 0, cz);
+          if (tileDepth < (fpv ? -1.2 : -1.0) || !inHorizontalCone(cx, cz, tileDepth)) continue;
           fillPoly3([[cx - 1, 0.005, cz - 1], [cx + 1, 0.005, cz - 1], [cx + 1, 0.005, cz + 1], [cx - 1, 0.005, cz + 1]], col);
         }
       }
@@ -4018,17 +4516,38 @@
         drawModel(MODELS[o.type] || MODELS.coin, o.x, flat ? 0 : 0.75 + Math.sin(time * 3 + o.x) * 0.12, o.z, flat ? 0 : time * 1.6, 1.15);
       } else if (item.kind === 'bot') {
         const sc = o.boss ? 2.4 : 1, col = o.hyp > 0 ? [230, 120, 220] : (o.stun > 0 ? [120, 160, 230] : (o.wind > 0 ? [225, 80, 80] : (o.boss ? [150, 60, 170] : BOT_COLOR)));
-        const by = 0.5 * sc + Math.sin(time * 5 + o.x * 1.7) * 0.04 * sc;
-        drawModel(o.boss ? BOSS_PARTS : BOT_PARTS, o.x, by, o.z, o.heading, sc, Math.max(0, o.flash / 0.12) * 0.8, col);
+        const bSpd = o.walkSpd || 0, bPh = o.walkPhase || 0;
+        const stepBounce = Math.abs(Math.sin(bPh)) * 0.14 * bSpd;
+        const idleFloat = Math.sin(time * 2.6 + o.hx * 1.3) * 0.025 * (1 - Math.min(1, bSpd));
+        const by = (0.5 + stepBounce + idleFloat) * sc;
+        let bAtk = 0;
+        if (o.wind > 0) bAtk = -0.65 * (1 - clamp(o.wind / 0.24, 0, 1)) - 0.2;
+        else if (o.strikeT > 0) bAtk = Math.sin((o.strikeT / Math.max(0.05, o.strikeDur || 0.22)) * PI) * 1.05;
+        const bAnim = {
+          pitch: o.movePitch || 0,
+          roll: o.moveRoll || 0,
+          twist: Math.sin(bPh) * 0.14 * bSpd + bAtk * 0.26,
+          phase: bPh,
+          spd: bSpd,
+          idleT: time + (o.hx || 0) * 0.4,
+          atk: bAtk,
+          atkDir: 1
+        };
+        drawModel(o.boss ? BOSS_PARTS : BOT_PARTS, o.x, by, o.z, o.heading, sc, Math.max(0, o.flash / 0.12) * 0.8, col, bAnim);
         if (o.weapon && MODELS[o.weapon]) {
           const bw = WEAPONS[o.weapon];
-          let wa = o.heading, wf = 0.25 * sc, wy = by - 0.04 * sc;
+          let wa = o.heading, wf = 0.25 * sc + Math.sin(bPh) * 0.11 * bSpd * sc, wy = -0.04 * sc;
           if (o.wind > 0 && bw && bw.kind !== 'proj') {
             const pWind = clamp(1 - o.wind / 0.25, 0, 1);
-            if (o.weapon === 'knife' || o.weapon === 'spear') wf += pWind * 0.45 * sc;
-            else { wa = o.heading - 0.95 + pWind * 1.95; wy += Math.sin(pWind * PI) * 0.18 * sc; }
+            if (o.weapon === 'knife' || o.weapon === 'spear') wf -= pWind * 0.18 * sc;
+            else { wa = o.heading - 0.85 * pWind; wy += 0.12 * pWind * sc; }
+          } else if (o.strikeT > 0 && bw && bw.kind !== 'proj') {
+            const pStr = 1 - o.strikeT / Math.max(0.05, o.strikeDur || 0.22);
+            if (o.weapon === 'knife' || o.weapon === 'spear') wf += Math.sin(pStr * PI) * 0.48 * sc;
+            else { wa = o.heading - 0.8 + pStr * 1.85; wy += Math.sin(pStr * PI) * 0.14 * sc; }
           }
-          drawModel(MODELS[o.weapon], o.x + Math.cos(o.heading) * 0.62 * sc + Math.sin(o.heading) * wf, wy, o.z - Math.sin(o.heading) * 0.62 * sc + Math.cos(o.heading) * wf, wa, 0.85 * sc);
+          const wpOff = xformBodyVec(0.62 * sc, wy, wf, o.heading, bAnim.pitch, bAnim.roll, bAnim.twist);
+          drawModel(MODELS[o.weapon], o.x + wpOff[0], by + wpOff[1], o.z + wpOff[2], wa, 0.85 * sc);
         }
         if (!o.boss) hpBar3(o.x, 1.5, o.z, o.hp / o.max);
         if (o.wind > 0) { const p = proj(o.x, 2.0 * sc, o.z); if (p[2] > NEAR) { ctx.fillStyle = '#ff4d4d'; ctx.beginPath(); ctx.arc(p[0], p[1], 11 * (o.boss ? 1.6 : 1), 0, TAU); ctx.fill(); ctx.fillStyle = '#fff'; ctx.font = `bold ${16 * (o.boss ? 1.6 : 1)}px sans-serif`; ctx.fillText('!', p[0], p[1] + 1); } }
@@ -4036,8 +4555,19 @@
         const rSk = skinById(o.skin);
         const rCol = [80, 200, 255];
         const rRot = (typeof o.rot === 'number') ? o.rot : (o.heading || 0);
-        const ry = (typeof o.y === 'number') ? o.y : rSk.hh;
-        drawModel(rSk.parts, o.x, ry, o.z, rRot, 1, Math.max(0, (o.flash || 0) / 0.15) * 0.7, rCol);
+        const rSpd = o.walkSpd || 0, rPh = o.walkPhase || 0;
+        const ry = ((typeof o.y === 'number') ? o.y : rSk.hh) + Math.abs(Math.sin(rPh)) * 0.14 * rSpd;
+        const rAnim = {
+          pitch: o.movePitch || 0,
+          roll: o.moveRoll || 0,
+          twist: Math.sin(rPh) * 0.13 * rSpd,
+          phase: rPh,
+          spd: rSpd,
+          idleT: time + (o.x || 0) * 0.3,
+          atk: 0,
+          atkDir: 1
+        };
+        drawModel(rSk.parts, o.x, ry, o.z, rRot, 1, Math.max(0, (o.flash || 0) / 0.15) * 0.7, rCol, rAnim);
         hpBar3(o.x, ry + rSk.hh + 0.55, o.z, (o.hp || 100) / Math.max(1, o.maxHp || 100), 1.0);
         const np = proj(o.x, ry + rSk.hh + 0.9, o.z);
         if (np[2] > NEAR) {
@@ -4046,15 +4576,32 @@
           ctx.fillText(o.nick || 'Игрок', np[0], np[1]);
         }
       } else if (item.kind === 'player') {
-        const cy = skin.hh + Math.abs(Math.sin(player.bob)) * 0.22 * player.speed;
+        const stepHop = Math.abs(Math.sin(player.bob)) * 0.16 * player.speed;
+        const idleFloat = Math.sin(time * 2.4) * 0.02 * (1 - player.speed);
+        const cy = skin.hh + stepHop + idleFloat;
         const blink = hurtT > 0 ? 0.7 : 0;
-        drawModel(skin.parts, player.x, cy, player.z, player.heading, 1, blink);
+        let pAtk = 0, pAtkDir = 1;
+        if (player.swing) {
+          const st = clamp(player.swing.t / Math.max(0.01, player.swing.dur), 0, 1);
+          pAtkDir = player.swing.dir || 1;
+          pAtk = st < 0.25 ? -(st / 0.25) * 0.45 : Math.sin(((st - 0.25) / 0.75) * PI) * 1.0;
+        }
+        const pAnim = {
+          pitch: player.pitch || 0,
+          roll: player.roll || 0,
+          twist: player.twist || 0,
+          phase: player.bob,
+          spd: player.speed,
+          idleT: time,
+          atk: pAtk,
+          atkDir: pAtkDir
+        };
+        drawModel(skin.parts, player.x, cy, player.z, player.heading, 1, blink, null, pAnim);
         const wKey = sel || 'fist';
         const anim = computeWeaponAnim(player.swing, wKey, true);
-        const hd = player.heading;
-        const ch = Math.cos(hd), sh = Math.sin(hd);
-        const sx = 0.72 + anim.ox * 0.65, fz = 0.35 + anim.oz;
-        drawModel(MODELS[wKey], player.x + ch * sx + sh * fz, cy - 0.04 + anim.oy, player.z - sh * sx + ch * fz, hd + anim.ry, (sel ? 0.85 : 1) * anim.sc);
+        const sx = 0.68 + anim.ox * 0.65, fz = 0.34 + anim.oz + Math.sin(player.bob) * 0.12 * player.speed;
+        const wpOff = xformBodyVec(sx, -0.04 + anim.oy, fz, player.heading, pAnim.pitch, pAnim.roll, pAnim.twist);
+        drawModel(MODELS[wKey], player.x + wpOff[0], cy + wpOff[1], player.z + wpOff[2], player.heading + anim.ry, (sel ? 0.85 : 1) * anim.sc);
         if (speedT > 0) fillPoly3(circle3(player.x, player.z, 1.1 + 0.1 * Math.sin(time * 12), 0.05, 12), 'rgba(123,223,242,0.18)');
         if (rageT > 0) fillPoly3(circle3(player.x, player.z, 1.3 + 0.1 * Math.sin(time * 10), 0.06, 12), 'rgba(255,120,40,0.2)');
         if (dashDodgeT > 0) fillPoly3(circle3(player.x, player.z, 1.25, 0.05, 12), 'rgba(123,223,242,0.34)');
@@ -4163,6 +4710,7 @@
     document.querySelectorAll('.screen').forEach((s) => s.classList.remove('show'));
     if (id) $(id).classList.add('show');
     const inGame = !id;
+    if (!inGame) clearAllInputs();
     document.body.classList.toggle('ingame', inGame);
     document.body.classList.toggle('fpv', inGame && fpv && !paused);
     if ((!inGame || paused) && document.pointerLockElement === cv && document.exitPointerLock) {
@@ -4437,7 +4985,8 @@
   }
   function setPaused(p) {
     if (state !== 'play') return;
-    paused = p; atkHeld = false; stick.x = stick.y = 0;
+    paused = p;
+    if (p) clearAllInputs();
     showScreen(p ? 'sPause' : null);
   }
   function syncSet() {
@@ -4615,7 +5164,6 @@
   $('aimBtn').addEventListener('pointerdown', (e) => { e.stopPropagation(); initAudio(); aimOn = !aimOn; sfx.click(); refreshHUD(); });
 
   const joy = $('joy'), knob = $('knob');
-  let joyId = null;
   function setKnob(dx, dy) {
     const r = joy.clientWidth * 0.36, d = Math.hypot(dx, dy);
     if (d > r) { dx = dx / d * r; dy = dy / d * r; }
@@ -4633,9 +5181,9 @@
   });
   function endJoy(e) { if (e.pointerId === joyId) { joyId = null; setKnob(0, 0); } }
   joy.addEventListener('pointerup', endJoy); joy.addEventListener('pointercancel', endJoy);
+  joy.addEventListener('lostpointercapture', () => { joyId = null; setKnob(0, 0); });
 
   const atk = $('atk');
-  let atkId = null, aimStart = null;
   function setAimAt(p) {
     const dx = p[0] - aimStart[0], dy = p[1] - aimStart[1];
     if (Math.hypot(dx, dy) > 18) {
@@ -4656,17 +5204,39 @@
     aimDragged = false; aimTurn = 0; aimStart = null;
   }
   atk.addEventListener('pointerup', endAtk); atk.addEventListener('pointercancel', endAtk);
+  atk.addEventListener('lostpointercapture', () => { atkId = null; atk.classList.remove('down'); atkHeld = false; aimDragged = false; aimTurn = 0; aimStart = null; });
 
-  let lookId = null, lx = 0, ly = 0, lookMoved = false, pinchDist = 0;
+  function tryRequestPointerLock() {
+    if (pointerLockBlocked || !cv.requestPointerLock || document.pointerLockElement === cv) return;
+    try {
+      const res = cv.requestPointerLock();
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => { pointerLockBlocked = true; });
+      }
+    } catch (e) {
+      pointerLockBlocked = true;
+    }
+  }
   document.addEventListener('pointerlockchange', () => {
     lastFpMx = null;
     lastFpMy = null;
-    if (fpv && document.pointerLockElement === cv) {
-      mx = W / 2;
-      my = H / 2;
+    if (document.pointerLockElement === cv) {
+      pointerLockBlocked = false;
+      if (fpv) { mx = W / 2; my = H / 2; }
     }
   });
-  window.addEventListener('blur', () => { lastFpMx = null; lastFpMy = null; mAim = false; atkHeld = false; });
+  document.addEventListener('pointerlockerror', () => {
+    pointerLockBlocked = true;
+    lastFpMx = null;
+    lastFpMy = null;
+  });
+  window.addEventListener('blur', clearAllInputs);
+  window.addEventListener('pagehide', clearAllInputs);
+  window.addEventListener('contextmenu', clearAllInputs);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearAllInputs(); });
+  document.addEventListener('focusin', (e) => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) clearAllInputs();
+  });
   document.addEventListener('mouseleave', () => { lastFpMx = null; lastFpMy = null; });
   function toggleFpv() {
     fpv = !fpv;
@@ -4674,8 +5244,8 @@
     lastFpMy = null;
     document.body.classList.toggle('fpv', fpv && state === 'play' && !paused);
     $('fpBtn').classList.toggle('on', fpv);
-    if (fpv && isDesk() && state === 'play' && !paused && cv.requestPointerLock) {
-      try { cv.requestPointerLock(); } catch (e) {}
+    if (fpv && isDesk() && state === 'play' && !paused) {
+      tryRequestPointerLock();
     } else if (!fpv && document.pointerLockElement === cv && document.exitPointerLock) {
       try { document.exitPointerLock(); } catch (e) {}
     }
@@ -4692,8 +5262,8 @@
       inputKind = 'desktop'; syncSet();
     }
     if (isDesk() || e.pointerType === 'mouse') {
-      if (fpv && cv.requestPointerLock && document.pointerLockElement !== cv) {
-        try { cv.requestPointerLock(); } catch (err) {}
+      if (fpv && document.pointerLockElement !== cv) {
+        tryRequestPointerLock();
       }
       if (e.button === 2) {
         if (!fpv) {
@@ -4797,11 +5367,17 @@
 
   window.addEventListener('keydown', (e) => {
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      clearMovementKeys();
+      return;
+    }
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-    keys[e.code] = true; keys[e.key.toLowerCase()] = true;
-    if (e.key === 'Escape') {
+    keys[e.code] = true;
+    if (e.repeat) return;
+    if (e.code === 'Escape') {
       if ($('regModal') && $('regModal').classList.contains('show')) { closeRegModal(); return; }
       if (state === 'play') setPaused(!paused);
+      return;
     }
     if (state !== 'play' || paused) return;
     if (e.code === 'Space') { atkHeld = true; attack(); }
@@ -4814,7 +5390,7 @@
     if (e.code === 'KeyF') $('bFs').click();
   });
   window.addEventListener('keyup', (e) => {
-    keys[e.code] = false; keys[e.key.toLowerCase()] = false;
+    if (e.code) keys[e.code] = false;
     if (e.code === 'Space') atkHeld = false;
   });
 
