@@ -278,7 +278,7 @@ async function startServer(): Promise<void> {
   } else {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {middlewareMode: true, allowedHosts: true},
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -297,6 +297,10 @@ async function startServer(): Promise<void> {
 
   httpServer.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '/').split('?')[0];
+    const wsProto = String(request.headers['sec-websocket-protocol'] || '');
+    if (wsProto.includes('vite-hmr')) {
+      return;
+    }
     if (urlPath !== '/ws' && urlPath !== '/') {
       socket.destroy();
       return;

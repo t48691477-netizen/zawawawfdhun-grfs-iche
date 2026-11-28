@@ -95,6 +95,12 @@
     return v < a ? a : (v > b ? b : v);
   }
 
+  let _bfsCap = 0;
+  let _bfsParent = new Int32Array(0);
+  let _bfsVisited = new Uint8Array(0);
+  const _bfsQueue = [];
+  const _bfsDirs = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]];
+
   // Построение кратчайшего пути по сетке (BFS) с обходом углов
   function findGridPath(sx, sz, tx, tz, gridW, gridH, isBlockedCell, maxNodes) {
     const toJ = (x) => clamp(Math.floor(x / 2 + gridW / 2), 0, gridW - 1);
@@ -121,26 +127,32 @@
     }
 
     const total = gridW * gridH;
-    const parent = new Int32Array(total);
-    parent.fill(-1);
-    const visited = new Uint8Array(total);
+    if (_bfsCap < total) {
+      _bfsCap = total;
+      _bfsParent = new Int32Array(total);
+      _bfsVisited = new Uint8Array(total);
+    }
+    const parent = _bfsParent;
+    const visited = _bfsVisited;
+    parent.fill(-1, 0, total);
+    visited.fill(0, 0, total);
     const startKey = si * gridW + sj;
     const targetKey = ti * gridW + tj;
 
-    const queue = [startKey];
+    _bfsQueue.length = 1;
+    _bfsQueue[0] = startKey;
     visited[startKey] = 1;
     let head = 0;
     let found = false;
     const limit = maxNodes || 540;
-    const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]];
 
-    while (head < queue.length && head < limit) {
-      const cur = queue[head++];
+    while (head < _bfsQueue.length && head < limit) {
+      const cur = _bfsQueue[head++];
       if (cur === targetKey) { found = true; break; }
       const ci = (cur / gridW) | 0;
       const cj = cur % gridW;
-      for (let k = 0; k < dirs.length; k++) {
-        const di = dirs[k][0], dj = dirs[k][1];
+      for (let k = 0; k < 8; k++) {
+        const di = _bfsDirs[k][0], dj = _bfsDirs[k][1];
         const ni = ci + di, nj = cj + dj;
         if (ni < 0 || nj < 0 || ni >= gridH || nj >= gridW) continue;
         const nk = ni * gridW + nj;
@@ -148,7 +160,7 @@
         if (di !== 0 && dj !== 0 && (isBlockedCell(ci + di, cj) || isBlockedCell(ci, cj + dj))) continue;
         visited[nk] = 1;
         parent[nk] = cur;
-        queue.push(nk);
+        _bfsQueue.push(nk);
       }
     }
 
@@ -219,6 +231,7 @@
       b.aiAimErr = (Math.random() - 0.5) * 2 * diff.aimJitter;
       b.aiNoiseT = 0.2 + Math.random() * 0.35;
       b.aiRole = Math.random() < 0.5 ? 'flanker' : 'pressure';
+      b.aiSlotId = Math.floor(Math.random() * 100000);
     }
 
     b.aiReactT -= dt;
@@ -236,7 +249,7 @@
       b.aiNoiseT = 0.2 + Math.random() * 0.3;
     }
 
-    // 1. Предсказание цели и перехват вектора движения игрока
+    // 1. Предсказание цели и перехват вектора движения цели
     const pvx = ctx.playerVx || 0;
     const pvz = ctx.playerVz || 0;
     const projSpeed = (wObj && wObj.speed) ? Math.min(25, wObj.speed * diff.projMult) : 16;
@@ -250,7 +263,7 @@
     const aimX = b.x + Math.sin(rawAimAng) * Math.max(2, d);
     const aimZ = b.z + Math.cos(rawAimAng) * Math.max(2, d);
 
-    // 2. Уход с линии прицела игрока (диагональный рывок вперёд/вбок)
+    // 2. Уход с линии прицела цели (диагональный рывок вперёд/вбок)
     let underPlayerAim = false;
     if (los && d < 14 && diff.aimEvade > 0.08) {
       const pFwdX = Math.sin(player.heading || 0);
@@ -269,15 +282,48 @@
       }
     }
 
-    // 3. Командный учёт союзников для флангового окружения
+    // 3. Командный учёт союзников: распределение фланговых слотов и вектор отталкивания от толпы
     let frontAllies = 0;
+    let slotIdx = 0;
+    let slotTotal = 1;
+    let allyRepX = 0;
+    let allyRepZ = 0;
+    const mySlotId = b.aiSlotId || 0;
     const bots = ctx.bots || [];
     for (let i = 0; i < bots.length; i++) {
       const o = bots[i];
       if (o === b || o.dead || o.boss) continue;
+      const sameTeam = b.team !== undefined && o.team !== undefined && o.team === b.team;
+      const sepDx = b.x - o.x;
+      const sepDz = b.z - o.z;
+      const sepD = Math.hypot(sepDx, sepDz);
+      const sepRadius = sameTeam ? 3.25 : 1.75;
+      if (sepD < sepRadius) {
+        const pushW = sameTeam ? (1 - sepD / sepRadius) * 2.6 : (1 - sepD / sepRadius) * 1.1;
+        if (sepD > 0.02) {
+          allyRepX += (sepDx / sepD) * pushW;
+          allyRepZ += (sepDz / sepD) * pushW;
+        } else {
+          const fallbackAng = ((mySlotId % 8) / 8) * TAU;
+          allyRepX += Math.sin(fallbackAng) * pushW;
+          allyRepZ += Math.cos(fallbackAng) * pushW;
+        }
+      }
+      if (!sameTeam) continue;
       const od = Math.hypot(player.x - o.x, player.z - o.z);
       if (od < d + 1.0 && od < 8.5) frontAllies++;
+      if (od < 11.5 && (o.combatTgt === player || od < d + 2.5)) {
+        slotTotal++;
+        const oId = o.aiSlotId || i;
+        if (oId < mySlotId || (oId === mySlotId && i < bots.indexOf(b))) slotIdx++;
+      }
     }
+
+    // Уникальный угол захода для каждого союзника вокруг цели (0, +1.05, -1.05, +2.05, -2.05 рад)
+    const flankOffsets = [0, 1.05, -1.05, 2.05, -2.05, 2.85];
+    const flankAngle = flankOffsets[slotIdx % flankOffsets.length] * (slotTotal > 1 ? 1 : 0);
+    const dirToTgtX = dx / Math.max(0.1, d);
+    const dirToTgtZ = dz / Math.max(0.1, d);
 
     let moveTx = los ? predX : (b.lastPx ?? player.x);
     let moveTz = los ? predZ : (b.lastPz ?? player.z);
@@ -290,7 +336,7 @@
     if (los) {
       if (isRanged) {
         // Дальний бой: оптимальная огневая дистанция, плотный стрейф-дуэль и короткий пик при долгом откате
-        const idealMin = Math.min(4.2, (wObj.range || 10) * 0.34);
+        const idealMin = Math.min(4.6, (wObj.range || 10) * 0.36);
         const idealMax = Math.min(11.5, (wObj.range || 10) * 0.85);
         const perpX = (-dz / d) * b.aiFeintDir;
         const perpZ = (dx / d) * b.aiFeintDir;
@@ -306,8 +352,8 @@
           }
           if (b.aiCoverPt && b.aiCoverT > 0) {
             stateName = 'peek_cover';
-            moveTx = b.aiCoverPt[0];
-            moveTz = b.aiCoverPt[1];
+            moveTx = b.aiCoverPt[0] + allyRepX * 0.8;
+            moveTz = b.aiCoverPt[1] + allyRepZ * 0.8;
             spdMult *= 1.08;
             b.aiState = stateName;
             return {
@@ -319,55 +365,77 @@
           }
         }
 
+        // Распределяем стрелков по дуге сектора, чтобы они вели перекрёстный огонь, а не стояли друг в друге
+        const arcR = clamp(d, idealMin + 0.6, idealMax - 0.5);
+        const tgtFromBotAng = Math.atan2(b.x - player.x, b.z - player.z);
+        const slotSpread = slotTotal > 1 ? (((slotIdx % 2 === 0 ? 1 : -1) * Math.ceil(slotIdx / 2)) * 0.42) : 0;
+        const desiredPosAng = tgtFromBotAng + slotSpread;
+        const arcX = player.x + Math.sin(desiredPosAng) * arcR;
+        const arcZ = player.z + Math.cos(desiredPosAng) * arcR;
+
         if (d < idealMin) {
-          // Стрелок смещается по диагонали, не теряя огневой контакт
           stateName = 'kite_strafe';
-          moveTx = b.x - (dx / d) * 1.8 + perpX * 3.6;
-          moveTz = b.z - (dz / d) * 1.8 + perpZ * 3.6;
+          moveTx = b.x - dirToTgtX * 1.9 + perpX * 3.4 + allyRepX * 1.4;
+          moveTz = b.z - dirToTgtZ * 1.9 + perpZ * 3.4 + allyRepZ * 1.4;
           spdMult *= 1.08;
         } else if (d > idealMax) {
           stateName = 'close_range';
-          moveTx = predX + perpX * 1.4;
-          moveTz = predZ + perpZ * 1.4;
+          moveTx = predX + (arcX - predX) * 0.35 + perpX * 1.3 + allyRepX * 1.2;
+          moveTz = predZ + (arcZ - predZ) * 0.35 + perpZ * 1.3 + allyRepZ * 1.2;
           spdMult *= 1.08;
         } else {
           stateName = underPlayerAim ? 'evade_strafe' : 'strafe_duel';
-          moveTx = b.x + perpX * 3.6 + (dx / d) * 0.8;
-          moveTz = b.z + perpZ * 3.6 + (dz / d) * 0.8;
+          moveTx = b.x + perpX * 3.2 + (arcX - b.x) * 0.45 + dirToTgtX * 0.4 + allyRepX * 1.5;
+          moveTz = b.z + perpZ * 3.2 + (arcZ - b.z) * 0.45 + dirToTgtZ * 0.4 + allyRepZ * 1.5;
           spdMult *= 1.06;
         }
       } else {
-        // Ближний бой: жёсткий перехват цели, режущий фланговый заход на средней дистанции и плотный навал вблизи
+        // Ближний бой: держим рабочую дуэльную дистанцию (~1.45-2.0м), окружаем цель по фланговым слотам и не слипаемся
         const perpX = (-dz / d) * b.aiFeintDir;
         const perpZ = (dx / d) * b.aiFeintDir;
-        if (d <= reach + 1.4) {
-          // В зоне атаки или полушаге от неё: жёстко режем на игрока, чтобы не дать разорвать дистанцию!
+        const duelDist = clamp(reach * 0.72, 1.45, 1.85);
+        const baseBackAng = Math.atan2(b.x - predX, b.z - predZ);
+        const ringAng = baseBackAng + flankAngle * 0.55;
+        const slotPtX = predX + Math.sin(ringAng) * duelDist;
+        const slotPtZ = predZ + Math.cos(ringAng) * duelDist;
+
+        if (d < 1.32) {
+          // Слишком близко — уходим в сторону на дугу удара, чтобы боты не застревали друг в друге
+          stateName = 'melee_circle';
+          moveTx = b.x + perpX * 2.2 - dirToTgtX * 0.95 + allyRepX * 1.4;
+          moveTz = b.z + perpZ * 2.2 - dirToTgtZ * 0.95 + allyRepZ * 1.4;
+          spdMult *= 1.08;
+        } else if (d <= reach + 1.4) {
           stateName = 'melee_press';
-          const sideAmt = b.atkCd > 0.18 ? 0.75 : 0.15;
-          moveTx = predX + perpX * sideAmt;
-          moveTz = predZ + perpZ * sideAmt;
-          spdMult *= 1.15;
-        } else if ((b.aiRole === 'flanker' || frontAllies >= 1) && d > 4.2 && d < 14 && diff.flankSkill > 0.4) {
-          // На подходе сближаемся по дуге (боковое смещение max 1.1м), не кружимся зря вдали
+          if (slotIdx > 0 && slotTotal > 1) {
+            moveTx = slotPtX + perpX * 0.45 + allyRepX * 1.1;
+            moveTz = slotPtZ + perpZ * 0.45 + allyRepZ * 1.1;
+          } else {
+            const sideAmt = b.atkCd > 0.18 ? 1.1 : 0.35;
+            moveTx = predX - dirToTgtX * 1.1 + perpX * sideAmt + allyRepX * 1.0;
+            moveTz = predZ - dirToTgtZ * 1.1 + perpZ * sideAmt + allyRepZ * 1.0;
+          }
+          spdMult *= 1.14;
+        } else if ((b.aiRole === 'flanker' || frontAllies >= 1 || slotIdx > 0) && d > 3.6 && d < 15 && diff.flankSkill > 0.35) {
+          // Фланговый обход с разнесением левого/правого крыла по слоту
           stateName = 'flank_pincer';
-          const sideSign = ((b.hx + b.hz) >= 0 ? 1 : -1) * (frontAllies % 2 === 0 ? 1 : -1);
+          const sideSign = slotIdx > 0 ? (slotIdx % 2 === 1 ? 1 : -1) : ((mySlotId % 2 === 0) ? 1 : -1);
           const pSideX = (-dz / d) * sideSign;
           const pSideZ = (dx / d) * sideSign;
-          const lat = clamp(d * 0.16, 0.7, 1.35) * diff.flankSkill;
-          moveTx = predX + pSideX * lat;
-          moveTz = predZ + pSideZ * lat;
+          const lat = clamp(d * 0.24, 1.25, 2.8) * Math.max(0.65, diff.flankSkill);
+          moveTx = predX + pSideX * lat + allyRepX * 1.35;
+          moveTz = predZ + pSideZ * lat + allyRepZ * 1.35;
           spdMult *= 1.14;
         } else {
-          // Прямой навал на точку перехвата игрока
           stateName = 'melee_rush';
-          const zig = underPlayerAim ? 0.95 : 0.25;
-          moveTx = predX + perpX * zig;
-          moveTz = predZ + perpZ * zig;
+          const zig = underPlayerAim ? 1.05 : 0.38;
+          moveTx = predX + perpX * zig + allyRepX * 1.25;
+          moveTz = predZ + perpZ * zig + allyRepZ * 1.25;
           spdMult *= 1.14;
         }
       }
     } else {
-      // Поиск кратчайшего пути BFS до цели за стенами
+      // Поиск кратчайшего пути BFS до цели за стенами с разнесением полосы для союзников
       stateName = 'hunt_path';
       if (b.aiPathT <= 0 || !b.aiPath || !b.aiPath.length) {
         b.aiPathT = 0.24 + Math.random() * 0.12;
@@ -380,9 +448,22 @@
         }
         const wp = b.aiPath[b.aiPathIdx];
         if (wp) {
-          moveTx = wp[0];
-          moveTz = wp[1];
+          const laneSign = (mySlotId % 3) - 1;
+          const wdx = wp[0] - b.x, wdz = wp[1] - b.z, wd = Math.hypot(wdx, wdz) || 1;
+          const offX = (-wdz / wd) * laneSign * 0.42 + allyRepX * 0.7;
+          const offZ = (wdx / wd) * laneSign * 0.42 + allyRepZ * 0.7;
+          const candX = wp[0] + offX, candZ = wp[1] + offZ;
+          if (!ctx.hitsSolid || !ctx.hitsSolid(candX, candZ, 0.56)) {
+            moveTx = candX;
+            moveTz = candZ;
+          } else {
+            moveTx = wp[0];
+            moveTz = wp[1];
+          }
         }
+      } else {
+        moveTx += allyRepX * 0.9;
+        moveTz += allyRepZ * 0.9;
       }
       spdMult *= 1.12;
     }
